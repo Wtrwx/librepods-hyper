@@ -98,6 +98,11 @@ data class AirPodsUiState(
 
     val dynamicEndOfCharge: Boolean = false,
 
+    val heartRateEnabled: Boolean = false,
+    val heartRateBpm: Int? = null,
+    val heartRateUnavailable: Boolean = false,
+    val heartRateNeedsLocalRoute: Boolean = false,
+
     val connectionSuccessful: Boolean = false,
     val timeUntilFOSSPremiumExpiry: Long = 0L,
 
@@ -214,8 +219,27 @@ class AirPodsViewModel(
         observeATT()
         observeSharedPreferences()
         observeBilling()
+        heartRateObservation?.cancel()
+        heartRateObservation = viewModelScope.launch {
+            service.heartRateState.collect { heartRate ->
+                _uiState.update {
+                    it.copy(
+                        heartRateEnabled = heartRate.enabled,
+                        heartRateBpm = heartRate.bpm,
+                        heartRateUnavailable = heartRate.unavailable,
+                        heartRateNeedsLocalRoute = heartRate.needsLocalRoute,
+                    )
+                }
+            }
+        }
         if (isDemoMode) activateDemoMode()
         isReady = true
+    }
+
+    private var heartRateObservation: kotlinx.coroutines.Job? = null
+
+    fun setHeartRateMonitoringEnabled(enabled: Boolean) {
+        if (!isDemoMode) service.setHeartRateMonitoringEnabled(enabled)
     }
 
     private val _uiState = MutableStateFlow(AirPodsUiState())

@@ -172,6 +172,7 @@ fun AirPodsSettingsRoute(
 
             onAutomaticEarDetectionChanged = viewModel::setAutomaticEarDetectionEnabled,
             onAutomaticConnectionChanged = viewModel::setAutomaticConnectionEnabled,
+            onHeartRateEnabledChanged = viewModel::setHeartRateMonitoringEnabled,
             setDynamicEndOfCharge = viewModel::setDynamicEndOfCharge,
             setOffListeningMode = viewModel::setOffListeningMode,
             disconnect = viewModel::disconnect,
@@ -214,6 +215,7 @@ fun AirPodsSettingsScreen(
 
         onAutomaticEarDetectionChanged: (Boolean) -> Unit,
         onAutomaticConnectionChanged: (Boolean) -> Unit,
+        onHeartRateEnabledChanged: (Boolean) -> Unit = {},
         setDynamicEndOfCharge: (Boolean) -> Unit,
         setOffListeningMode: (Boolean) -> Unit,
         disconnect: () -> Unit,
@@ -431,6 +433,26 @@ fun AirPodsSettingsScreen(
                         )
                     }
                     Spacer(modifier = Modifier.height(8.dp))
+                }
+            }
+
+            if (state.isLocallyConnected && state.instance?.model?.capabilities?.contains(Capability.HRM) == true) {
+                item(key = "heart_rate") {
+                    Spacer(modifier = Modifier.height(16.dp))
+                    val bpm = state.heartRateBpm
+                    StyledToggle(
+                        title = stringResource(R.string.heart_rate),
+                        label = stringResource(R.string.heart_rate_monitoring),
+                        description = when {
+                            bpm != null -> stringResource(R.string.heart_rate_bpm, bpm)
+                            state.heartRateEnabled -> stringResource(R.string.heart_rate_measuring)
+                            state.heartRateNeedsLocalRoute -> stringResource(R.string.heart_rate_local_route)
+                            state.heartRateUnavailable -> stringResource(R.string.heart_rate_unavailable)
+                            else -> null
+                        },
+                        checked = state.heartRateEnabled,
+                        onCheckedChange = onHeartRateEnabledChanged
+                    )
                 }
             }
 

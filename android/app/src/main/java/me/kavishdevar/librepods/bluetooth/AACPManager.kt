@@ -20,6 +20,7 @@
 
 package me.kavishdevar.librepods.bluetooth
 
+import android.bluetooth.BluetoothSocket
 import android.util.Log
 import me.kavishdevar.librepods.data.Capability
 import me.kavishdevar.librepods.data.CustomEq
@@ -200,6 +201,8 @@ class AACPManager {
     var audioSource: AudioSource? = null
         private set
 
+    internal val heartRateProtocol = AirPodsHeartRateProtocol()
+
     var fallbackOtherDeviceMacs: List<String> = listOf()
 
     var eqData = FloatArray(8)
@@ -248,6 +251,7 @@ class AACPManager {
         fun onProximityKeysReceived(proximityKeys: ByteArray)
         fun onStemPressReceived(stemPress: ByteArray)
         fun onAudioSourceReceived(audioSource: ByteArray)
+        fun onHeartRateReceived(sample: AirPodsHeartRateSample) {}
         fun onOwnershipChangeReceived(owns: Boolean)
         fun onConnectedDevicesReceived(connectedDevices: List<ConnectedDevice>)
         fun onOwnershipToFalseRequest(sender: String, reasonReverseTapped: Boolean)
@@ -408,8 +412,15 @@ class AACPManager {
         return opcode + data
     }
 
+    fun receivePacket(packet: ByteArray): Boolean {
+        val routed = heartRateProtocol.route(packet)
+        routed.samples.forEach { callback?.onHeartRateReceived(it) }
+        routed.passthroughPackets.forEach(::receiveStandardPacket)
+        return routed.suppressRawLogging
+    }
+
     @OptIn(ExperimentalStdlibApi::class)
-    fun receivePacket(packet: ByteArray) {
+    private fun receiveStandardPacket(packet: ByteArray) {
         if (!packet.toHexString().startsWith("04000400")) {
             Log.w(
                 TAG, "Received packet does not start with expected header: ${
@@ -1033,7 +1044,8 @@ class AACPManager {
 
     @OptIn(ExperimentalStdlibApi::class)
     @Synchronized
-    fun sendPacket(packet: ByteArray): Boolean {
+    fun sendPacket(packet: ByteArray, expectedSocket: BluetoothSocket? = null): Boolean {
+        if (expectedSocket != null && expectedSocket !== BluetoothConnectionManager.aacpSocket) return false
         try {
             Log.d(TAG, "Sending packet: ${AacpPacketLog.format(packet)}")
 
@@ -1055,7 +1067,7 @@ class AACPManager {
                 )
             }
 
-            val socket = BluetoothConnectionManager.aacpSocket ?: return false
+            val socket = expectedSocket ?: BluetoothConnectionManager.aacpSocket ?: return false
 
             if (socket.isConnected) {
                 socket.outputStream?.write(packet)
@@ -1167,6 +1179,7 @@ class AACPManager {
         oldConnectedDevices = listOf()
         connectedDevices = listOf()
         audioSource = null
+        heartRateProtocol.reset()
     }
 
     fun parseInformationPacket(packet: ByteArray): AirPodsInformation {

@@ -42,6 +42,10 @@
 <!--        android:maxSdkVersion="30" />-->
     <uses-permission android:name="com.android.vending.BILLING" />
 
+    <queries>
+        <package android:name="com.milink.service" />
+    </queries>
+
     <application
         android:name=".LibrePodsApplication"
         android:allowBackup="true"

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.Binder
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,8 @@ import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
+import me.kavishdevar.librepods.milink.MiLinkAirPodsBridgeContract
+import me.kavishdevar.librepods.milink.MiLinkAirPodsHook
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.result.MethodData
 import java.lang.reflect.Method
@@ -69,6 +72,12 @@ class KotlinModule: XposedModule() {
             hookXiaomiBluetoothProvider(param)
         }
 
+        if (param.packageName == MiLinkAirPodsBridgeContract.MI_LINK_PACKAGE &&
+            param.isFirstPackage && Build.VERSION.SDK_INT >= 34 && loadModuleNativeLibrary(DEXKIT_SO)) {
+            runCatching { MiLinkAirPodsHook.install(this, param) }.onFailure {
+                log(Log.WARN, TAG, "MiLink AirPods panel hook unavailable", it)
+            }
+        }
 
         if (param.packageName == "com.google.android.settings") {
             hookSettingsController(param, "com.google.android.settings.bluetooth.AdvancedBluetoothDetailsHeaderController")

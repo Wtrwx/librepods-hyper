@@ -353,4 +353,12 @@ Awareness</string>
     <string name="deleted_log_files">Deleted %1$d log files</string>
     <string name="failed_delete_log_files">Failed to delete log files</string>
     <string name="compatibility_check_bypassed">Compatibility check bypassed. Are you sure your device is compatible?</string>
+    <string name="phone_first_reconnect">Prefer this phone when opening the case</string>
+    <string name="phone_first_reconnect_description">Try twice within 5 seconds to reconnect this phone when the case opens. Smart routing still controls which device plays audio.</string>
+    <string name="heart_rate">Heart rate</string>
+    <string name="heart_rate_monitoring">Measure heart rate</string>
+    <string name="heart_rate_bpm">%1$d BPM</string>
+    <string name="heart_rate_measuring">Measuring…</string>
+    <string name="heart_rate_local_route">Switch the AirPods audio to this phone to measure.</string>
+    <string name="heart_rate_unavailable">No reading. Make sure your AirPods are in your ears and try again.</string>
 </resources>
