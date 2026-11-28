@@ -22,6 +22,7 @@
 | --- | --- | --- |
 | 系统蓝牙 | `com.android.bluetooth` 或 `com.google.android.bluetooth` | AirPods 控制通道与 Device ID Hook |
 | 小米蓝牙扩展 | `com.xiaomi.bluetooth` | 小米连接兼容与系统电量集成 |
+| 小米融合设备中心 | `com.milink.service` | 受支持的 HyperOS 面板的电量与降噪模式控制 |
 | 系统设置 | `com.android.settings` 或 `com.google.android.settings` | 系统蓝牙设备信息集成 |
 
 5. 按 App 提示完成兼容性设置并重新加载蓝牙；系统要求时重启手机。重新连接 AirPods 后确认 App 可以读取耳机状态。
@@ -36,6 +37,10 @@
 2. 开启「允许 Smart Routing 自动切换」。默认关闭，需要用户主动开启。
 3. 开启耳机的「自动连接」。
 4. 在 Android 和另一台设备上分别完成 AirPods 配对，然后测试双向播放与连接顺序。
+
+「开盖后优先连接手机」默认开启。检测到开盖后，App 在 5 秒内最多发起两次回连尝试。当前播放归属由智能切换决定。
+
+AirPods Pro 3 连接后，可在耳机设置中开启「测量心率」。耳机音频切换到其他设备时，测量会随之停止。
 
 「辅助听力控制通道」独立控制 ATT 相关功能，默认关闭。只有需要对应的听力 / 通透自定义设置时再开启，并在修改后重新连接耳机。
 

@@ -25,7 +25,10 @@
 | --- | --- |
 | 多设备音频切换 | 通过 AACP / TiPi 协调 Android 与另一台设备的音频所有权；支持播放触发切换与远端接管时暂停本机媒体 |
 | 连接顺序处理 | 初始化连接优先级名单，并在对端连接就绪后发送中继消息，修复先连 Android、后连 iPhone 的相关路径 |
+| 开盖回连 | 开盖时尝试回连已配对的手机，默认开启 |
 | HyperOS 系统集成 | 小米蓝牙扩展兼容、左右耳与充电盒精确电量、系统设备元数据保留 |
+| 融合设备中心 | 在受支持的 HyperOS 面板中显示电量并切换通透、自适应和降噪 |
+| 心率 | AirPods Pro 3 连接后可在耳机设置中测量并查看实时读数 |
 | 日常控制 | 降噪、通透、自适应模式、入耳检测、电量通知、快捷设置与桌面小组件 |
 | 连接提示 | 可配置底部弹窗与灵动岛样式提示 |
 | MIUIx 外观 | MIUIx 主题与主要界面控件，提供浅色 / 深色适配；可切换 Apple 或 Material 3 外观 |
@@ -82,6 +85,8 @@ APK 输出到 `android/app/build/outputs/apk/foss/debug/app-foss-debug.apk`。�
 ## 来源与许可
 
 感谢 LibrePods 上游维护者 [kavishdevar](https://github.com/kavishdevar)、[librepods-org](https://github.com/librepods-org) 及所有贡献者，以及 [tyalie](https://github.com/tyalie)、[pabloaul](https://github.com/pabloaul)、[rithvikvibhu](https://github.com/rithvikvibhu)、[devnoname120](https://github.com/devnoname120)、[timgromeyer](https://github.com/timgromeyer) 的协议研究与实现工作。部分界面实现来自 [Kyant0](https://github.com/Kyant0) 的开源项目；依赖许可见应用内的开源许可页面。Hyper 的开发、逆向和测试也使用了 AI 辅助。
+
+感谢 Yu-Yuqing 公开 RC2 的开盖回连实现，也感谢 Tao Zhang（beidaoc）公开小米与 Mac 的智能切换改动、AirPods 心率协议和 MiLink 融合设备中心实现。[开盖回连](https://github.com/Yu-Yuqing/librepods/commit/e820e6d30aa0432b1cc94c55acf7b20d546c547b) · [智能切换](https://github.com/Yu-Yuqing/librepods/commit/1541f10ae8302ff6b1412ff198672f3fcf0de4e2) · [心率](https://github.com/Yu-Yuqing/librepods/commit/4dad46f266) · [融合设备中心](https://github.com/Yu-Yuqing/librepods/commit/397550126185d0e53989b8b631ec30921c065eb5)
 
 Copyright (C) 2025 LibrePods contributors. Hyper 的新增修改由相应贡献者维护。本项目继续采用 **GPL-3.0-or-later**，完整条款见 [LICENSE](./LICENSE)，保留源文件中的版权与许可声明。
 
