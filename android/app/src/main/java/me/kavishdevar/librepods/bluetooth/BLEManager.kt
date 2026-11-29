@@ -61,10 +61,9 @@ class BLEManager(private val context: Context) {
         val connectionState: String = "Unknown"
     )
 
-    @Volatile private var latestProcessedStatus: AirPodsStatus? = null
-    private var latestScanTimestampNanos = Long.MIN_VALUE
-
-    fun getMostRecentStatus(): AirPodsStatus? = latestProcessedStatus
+    fun getMostRecentStatus(): AirPodsStatus? {
+        return deviceStatusMap.values.maxByOrNull { it.lastSeen }
+    }
 
     interface AirPodsStatusListener {
         fun onDeviceStatusChanged(device: AirPodsStatus, previousStatus: AirPodsStatus?)
@@ -83,6 +82,7 @@ class BLEManager(private val context: Context) {
     private val sharedPreferences: SharedPreferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private var currentGlobalLidState: Boolean? = null
     private var lastBroadcastTime: Long = 0
+    private val processedAddresses = mutableSetOf<String>()
 
     private val lastValidCaseBatteryMap = mutableMapOf<String, Int>()
     private val modelNames = mapOf(
@@ -175,10 +175,10 @@ class BLEManager(private val context: Context) {
                 }
 
                 override fun onBatchScanResults(results: List<ScanResult>) {
-                    results.sortedByDescending { it.timestampNanos }
-                        .distinctBy { it.device.address }
-                        .asReversed()
-                        .forEach(::processScanResult)
+                    processedAddresses.clear()
+                    for (result in results) {
+                        processScanResult(result)
+                    }
                 }
 
                 override fun onScanFailed(errorCode: Int) {
@@ -254,7 +254,9 @@ class BLEManager(private val context: Context) {
             val scanRecord = result.scanRecord ?: return
             val address = result.device.address
 
-            if (result.timestampNanos < latestScanTimestampNanos) return
+            if (processedAddresses.contains(address)) {
+                return
+            }
 
             val manufacturerData = scanRecord.getManufacturerSpecificData(76) ?: return
             if (manufacturerData.size <= 20) return
@@ -268,6 +270,9 @@ class BLEManager(private val context: Context) {
                 Log.d(TAG, "RPA verified and added to trusted list: $address")
             }
 
+            processedAddresses.add(address)
+            lastBroadcastTime = System.currentTimeMillis()
+
             val encryptionKey = getEncryptionKeyFromPreferences()
             val decryptedData = if (encryptionKey != null) decryptLastBytes(manufacturerData, encryptionKey) else null
             val parsedStatus = if (decryptedData != null && decryptedData.size == 16) {
@@ -278,21 +283,30 @@ class BLEManager(private val context: Context) {
 
             val previousStatus = deviceStatusMap[address]
             deviceStatusMap[address] = parsedStatus
-            latestScanTimestampNanos = result.timestampNanos
-            latestProcessedStatus = parsedStatus
-            lastBroadcastTime = parsedStatus.lastSeen
 
             airPodsStatusListener?.let { listener ->
-                if (currentGlobalLidState != parsedStatus.lidOpen) {
-                    currentGlobalLidState = parsedStatus.lidOpen
-                    listener.onLidStateChanged(parsedStatus.lidOpen)
-                }
                 if (previousStatus == null) {
                     listener.onBroadcastFromNewAddress(parsedStatus)
                     Log.d(TAG, "New AirPods device detected: $address")
+
+                    if (currentGlobalLidState == null || currentGlobalLidState != parsedStatus.lidOpen) {
+                        currentGlobalLidState = parsedStatus.lidOpen
+                        listener.onLidStateChanged(parsedStatus.lidOpen)
+                        Log.d(TAG, "Lid state ${if (parsedStatus.lidOpen) "opened" else "closed"} (detected from new device)")
+                    }
                 } else {
                     if (parsedStatus != previousStatus) {
                         listener.onDeviceStatusChanged(parsedStatus, previousStatus)
+                    }
+
+                    if (parsedStatus.lidOpen != previousStatus.lidOpen) {
+                        val previousGlobalState = currentGlobalLidState
+                        currentGlobalLidState = parsedStatus.lidOpen
+
+                        if (previousGlobalState != parsedStatus.lidOpen) {
+                            listener.onLidStateChanged(parsedStatus.lidOpen)
+                            Log.d(TAG, "Lid state changed from $previousGlobalState to ${parsedStatus.lidOpen}")
+                        }
                     }
 
                     if (parsedStatus.isLeftInEar != previousStatus.isLeftInEar ||
@@ -388,7 +402,6 @@ class BLEManager(private val context: Context) {
         }
 
         if (hadDevices && deviceStatusMap.isEmpty()) {
-            latestProcessedStatus = null
             airPodsStatusListener?.onDeviceDisappeared()
         }
     }

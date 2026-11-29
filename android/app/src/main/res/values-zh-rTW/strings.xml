@@ -244,8 +244,6 @@
     <string name="bypass_compatiblity_check_confirmation">你確定你的裝置原生支援或已啟用 Xposed 模組嗎？</string>
     <string name="not_supported">不支援</string>
     <string name="check_the_repository_for_more_info">請查看儲存庫以獲取更多資訊。</string>
-    <string name="phone_first_reconnect">開蓋後優先連接手機</string>
-    <string name="phone_first_reconnect_description">偵測到開蓋後，在 5 秒內最多嘗試兩次重新連接手機。播放裝置仍由智慧切換決定。</string>
     <string name="heart_rate">心率</string>
     <string name="heart_rate_monitoring">測量心率</string>
     <string name="heart_rate_bpm">每分鐘 %1$d 次</string>

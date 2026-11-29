@@ -81,7 +81,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -91,7 +90,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.MainActivity
@@ -125,8 +123,6 @@ import me.kavishdevar.librepods.presentation.widgets.NoiseControlWidget
 import me.kavishdevar.librepods.utils.GestureDetector
 import me.kavishdevar.librepods.utils.HeadTracking
 import me.kavishdevar.librepods.utils.MediaController
-import me.kavishdevar.librepods.utils.PHONE_FIRST_RECONNECT_PREF
-import me.kavishdevar.librepods.utils.PhoneFirstReconnect
 import me.kavishdevar.librepods.utils.SystemApisUtils
 import me.kavishdevar.librepods.utils.SystemApisUtils.DEVICE_TYPE_UNTETHERED_HEADSET
 import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_COMPANION_APP
@@ -146,7 +142,6 @@ import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_UNTETHERED_RIGHT_
 import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_UNTETHERED_RIGHT_CHARGING
 import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_UNTETHERED_RIGHT_ICON
 import me.kavishdevar.librepods.utils.SystemApisUtils.METADATA_UNTETHERED_RIGHT_LOW_BATTERY_THRESHOLD
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.io.encoding.Base64
@@ -433,8 +428,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private var handleIncomingCallOnceConnected = false
 
     lateinit var bleManager: BLEManager
-    @Volatile private var phoneFirstReconnect: PhoneFirstReconnect? = null
-    private var phoneFirstReconnectJob: Job? = null
 
     companion object {
         init {
@@ -442,90 +435,22 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         }
     }
 
-    private fun phoneFirstReconnectEnabled(): Boolean = !config.bleOnlyMode &&
-        sharedPreferences.getBoolean(PHONE_FIRST_RECONNECT_PREF, true)
-
-    @SuppressLint("MissingPermission")
-    private fun schedulePhoneFirstReconnect() {
-        if (!phoneFirstReconnectEnabled() ||
-            checkSelfPermission("android.permission.BLUETOOTH_CONNECT") != PackageManager.PERMISSION_GRANTED) return
-        val adapter = getSystemService(BluetoothManager::class.java).adapter ?: return
-        if (!adapter.isEnabled) return
-        val target = adapter.bondedDevices.firstOrNull { it.address.equals(macAddress, ignoreCase = true) }
-            ?: return
-        val reconnect = PhoneFirstReconnect().apply { opened(SystemClock.elapsedRealtime()) }
-        phoneFirstReconnectJob?.cancel()
-        phoneFirstReconnect = reconnect
-        phoneFirstReconnectJob = routingScope.launch {
-            try {
-                while (reconnect.isActive(SystemClock.elapsedRealtime())) {
-                    delay(100)
-                    val status = bleManager.getMostRecentStatus() ?: continue
-                    val controlConnected = BluetoothConnectionManager.aacpSocket?.isConnected == true
-                    if (!reconnect.shouldAttempt(
-                            now = SystemClock.elapsedRealtime(),
-                            enabled = phoneFirstReconnectEnabled(),
-                            controlConnected = controlConnected,
-                            lidOpen = status.lidOpen,
-                            wearing = status.isLeftInEar || status.isRightInEar,
-                            bothCharging = status.isLeftCharging && status.isRightCharging
-                        )) continue
-                    Log.i(TAG, "Case-open reconnect, AirPods state=${status.connectionState}")
-                    connectPhoneFirstMedia(adapter, target, reconnect)
-                    if (!controlConnected) {
-                        withContext(Dispatchers.IO) {
-                            connectToSocket(adapter, target, reconnect = reconnect)
-                        }
-                    }
-                }
-            } finally {
-                if (phoneFirstReconnect === reconnect) phoneFirstReconnect = null
-            }
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun canContinuePhoneFirstReconnect(reconnect: PhoneFirstReconnect, target: BluetoothDevice): Boolean {
-        if (destroyed || phoneFirstReconnect !== reconnect || !phoneFirstReconnectEnabled() ||
-            !reconnect.isActive(SystemClock.elapsedRealtime()) ||
-            !target.address.equals(sharedPreferences.getString("mac_address", null), ignoreCase = true)) return false
-        val status = bleManager.getMostRecentStatus() ?: return false
-        return status.lidOpen || status.isLeftInEar || status.isRightInEar
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun connectPhoneFirstMedia(
-        adapter: BluetoothAdapter, target: BluetoothDevice, reconnect: PhoneFirstReconnect
-    ) {
-        try {
-            adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
-                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
-                    try {
-                        if (!canContinuePhoneFirstReconnect(reconnect, target)) return
-                        val state = proxy.getConnectionState(target)
-                        reconnect.mediaConnected = state == BluetoothProfile.STATE_CONNECTED
-                        // Establish the media link without changing policy or selecting an active device.
-                        if (state == BluetoothProfile.STATE_DISCONNECTED) {
-                            proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, target)
-                        }
-                    } catch (e: Exception) {
-                        Log.d(TAG, "Case-open A2DP request failed: ${e.message}")
-                    } finally {
-                        adapter.closeProfileProxy(profile, proxy)
-                    }
-                }
-
-                override fun onServiceDisconnected(profile: Int) = Unit
-            }, BluetoothProfile.A2DP)
-        } catch (e: Exception) {
-            Log.d(TAG, "Case-open A2DP proxy unavailable: ${e.message}")
-        }
-    }
-
     private val bleStatusListener = object : BLEManager.AirPodsStatusListener {
+        @SuppressLint("NewApi")
         override fun onDeviceStatusChanged(
             device: BLEManager.AirPodsStatus, previousStatus: BLEManager.AirPodsStatus?
         ) {
+            if (device.connectionState == "Disconnected" && BluetoothConnectionManager.aacpSocket?.isConnected != true) { // should never happen unless android messes up and sends us a stale broadcast
+                Log.d(TAG, "Seems no device has taken over, we will.")
+                val bluetoothManager = getSystemService(BluetoothManager::class.java)
+                val bluetoothAdapter = bluetoothManager.adapter
+                val bluetoothDevice = bluetoothAdapter.getRemoteDevice(
+                    sharedPreferences.getString(
+                        "mac_address", ""
+                    ) ?: ""
+                )
+                connectToSocket(bluetoothAdapter, bluetoothDevice)
+            }
             Log.d(TAG, "Device status changed")
             if (BluetoothConnectionManager.aacpSocket?.isConnected == true) return
             val leftLevel = bleManager.getMostRecentStatus()?.leftBattery ?: 0
@@ -554,7 +479,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             lidOpen: Boolean,
         ) {
             if (lidOpen) {
-                schedulePhoneFirstReconnect()
                 Log.d(TAG, "Lid opened")
                 showPopup(
                     this@AirPodsService,
@@ -1809,7 +1733,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         when (key) {
             "name" -> config.deviceName = preferences.getString(key, "AirPods") ?: "AirPods"
             "mac_address" -> macAddress = preferences.getString(key, "") ?: ""
-            PHONE_FIRST_RECONNECT_PREF -> if (!phoneFirstReconnectEnabled()) phoneFirstReconnectJob?.cancel()
             "automatic_ear_detection" -> config.earDetectionEnabled =
                 preferences.getBoolean(key, true)
 
@@ -2931,10 +2854,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     if (canUseLocalAudioRoute(generation) && routingState.consumeResume(generation, profileActive = true)) {
                         MediaController.resumeAfterRouteConfirmation()
                     }
-                } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED == action && isKnownAirPodsDevice(bluetoothDevice)) {
-                    val connected = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_CONNECTED
-                    phoneFirstReconnect?.mediaConnected = connected
-                    if (!connected) return
+                } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED == action &&
+                    intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_CONNECTED &&
+                    isKnownAirPodsDevice(bluetoothDevice)) {
                     // Reconnecting profiles on an existing ACL may produce no new
                     // ACL_CONNECTED/UUID broadcast. Rebuild the control channel too.
                     if (BluetoothConnectionManager.aacpSocket?.isConnected != true) {
@@ -3321,12 +3243,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     @Synchronized
     @SuppressLint("MissingPermission", "UnspecifiedRegisterReceiverFlag")
-    private fun connectToSocket(
-        adapter: BluetoothAdapter, device: BluetoothDevice, manual: Boolean = false,
-        reconnect: PhoneFirstReconnect? = null
+    fun connectToSocket(
+        adapter: BluetoothAdapter, device: BluetoothDevice, manual: Boolean = false
     ) {
         if (destroyed) return
-        if (reconnect != null && !canContinuePhoneFirstReconnect(reconnect, device)) return
         if (BluetoothConnectionManager.aacpSocket?.isConnected == true) {
             Log.d(TAG, "AACP socket is already connected, skipping duplicate request")
             return
@@ -3339,28 +3259,15 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             createBluetoothSocket(adapter, device, uuid, 4097)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create BluetoothSocket: ${e.message}")
-            if (reconnect == null) {
-                showSocketConnectionFailureNotification("Failed to create Bluetooth socket: ${e.localizedMessage}")
-            }
+            showSocketConnectionFailureNotification("Failed to create Bluetooth socket: ${e.localizedMessage}")
             return
         }
 
-        // Closing the pending socket unblocks connect() when the retry window expires.
-        val reconnectTimeout = reconnect?.let {
-            CoroutineScope(Dispatchers.IO).launch {
-                delay((it.deadlineMs() - SystemClock.elapsedRealtime()).coerceIn(1L, 1_800L))
-                if (!socket.isConnected) runCatching { socket.close() }
-            }
-        }
         try {
             runBlocking {
                 withTimeout(5000.milliseconds) {
                     try {
                         socket.connect()
-                        reconnectTimeout?.cancel()
-                        if (reconnect != null && !canContinuePhoneFirstReconnect(reconnect, device)) {
-                            throw IOException("Case-open reconnect expired")
-                        }
                         this@AirPodsService.device = device
                         BluetoothConnectionManager.aacpSocket = socket
                         aacpSessionId++
@@ -3443,7 +3350,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                             sendToast(
                                 "Couldn't connect to socket: ${e.localizedMessage}"
                             )
-                        } else if (reconnect == null) {
+                        } else {
                             showSocketConnectionFailureNotification("Couldn't connect to socket: ${e.localizedMessage}")
                         }
                         finishAacpSession(socket, "connection setup failed")
@@ -3459,7 +3366,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     sendToast(
                         "Couldn't connect to socket: timeout."
                     )
-                } else if (reconnect == null) {
+                } else {
                     showSocketConnectionFailureNotification("Couldn't connect to socket: Timeout")
                 }
                 return
@@ -3557,14 +3464,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             e.printStackTrace()
             finishAacpSession(socket, "connection exception")
             Log.d(TAG, "Failed to connect to BluetoothConnectionManager.aacpSocket?: ${e.message}")
-            if (reconnect == null) {
-                showSocketConnectionFailureNotification("Failed to establish connection: ${e.localizedMessage}")
-            }
+            showSocketConnectionFailureNotification("Failed to establish connection: ${e.localizedMessage}")
 //                isConnectedLocally = false
             this@AirPodsService.device = device
             updateNotificationContent(false)
-        } finally {
-            reconnectTimeout?.cancel()
         }
 //        } else {
 //            Log.d(TAG, "Already connected locally, skipping BluetoothConnectionManager.aacpSocket? connection (isConnectedLocally = $isConnectedLocally, BluetoothConnectionManager.aacpSocket?.isConnected = ${this::BluetoothConnectionManager.aacpSocket?.isInitialized && BluetoothConnectionManager.aacpSocket?.isConnected})")

@@ -14,7 +14,6 @@ LibrePods Hyper is an independently maintained [LibrePods](https://github.com/li
 | --- | --- |
 | Smart routing | AACP / TiPi audio ownership between Android and a second host, playback-triggered takeover and pausing Android when the remote host takes over |
 | Connection order | Connection priority list initialization and relay announcements after the peer reaches Connected |
-| Case-open reconnection | Reconnects the paired phone when the case opens, enabled by default |
 | HyperOS integration | Xiaomi Bluetooth compatibility, precise earbud / case battery values and preservation of system device metadata |
 | Xiaomi connected devices | Battery levels and Transparency, Adaptive and Noise Cancellation in supported MiLink panels |
 | Heart rate | Live readings in the earbud settings when AirPods Pro 3 are connected |
@@ -54,7 +53,7 @@ The APK is generated at `android/app/build/outputs/apk/foss/debug/app-foss-debug
 
 Thanks to [LibrePods](https://github.com/librepods-org/librepods), [kavishdevar](https://github.com/kavishdevar), its contributors and protocol researchers. See the [Chinese README](./README.md#来源与许可) for additional acknowledgements and [apple-wireshark](https://github.com/pabloaul/apple-wireshark) for protocol tooling. The interface uses [MIUIx](https://github.com/compose-miuix-ui/miuix) and includes work based on Kyant0's open-source components. Hyper development, reverse engineering and testing also use AI assistance.
 
-Thanks to Yu-Yuqing for publishing the RC2 case-open reconnection implementation and to Tao Zhang (beidaoc) for Xiaomi and Mac smart routing, the AirPods heart-rate protocol and the MiLink controls. [Case-open reconnection](https://github.com/Yu-Yuqing/librepods/commit/e820e6d30aa0432b1cc94c55acf7b20d546c547b) · [Smart routing](https://github.com/Yu-Yuqing/librepods/commit/1541f10ae8302ff6b1412ff198672f3fcf0de4e2) · [Heart rate](https://github.com/Yu-Yuqing/librepods/commit/4dad46f266) · [MiLink controls](https://github.com/Yu-Yuqing/librepods/commit/397550126185d0e53989b8b631ec30921c065eb5)
+Thanks to Yu-Yuqing for sharing the LibrePods community source and to Tao Zhang (beidaoc) for Xiaomi and Mac smart routing, the AirPods heart-rate protocol and the MiLink controls. [Community source](https://github.com/Yu-Yuqing/librepods) · [Smart routing](https://github.com/Yu-Yuqing/librepods/commit/1541f10ae8302ff6b1412ff198672f3fcf0de4e2) · [Heart rate](https://github.com/Yu-Yuqing/librepods/commit/4dad46f266) · [MiLink controls](https://github.com/Yu-Yuqing/librepods/commit/397550126185d0e53989b8b631ec30921c065eb5)
 
 Copyright (C) 2025 LibrePods contributors. Existing copyright and license notices remain in the source files. Distributed under [GPL-3.0-or-later](./LICENSE).
 

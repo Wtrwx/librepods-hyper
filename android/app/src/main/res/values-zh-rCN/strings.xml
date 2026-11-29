@@ -341,8 +341,6 @@
     <string name="deleted_log_files">已删除 %1$d 个日志文件</string>
     <string name="failed_delete_log_files">无法删除日志文件</string>
     <string name="compatibility_check_bypassed">已跳过兼容性检查。请确认你的设备受支持。</string>
-    <string name="phone_first_reconnect">开盖后优先连接手机</string>
-    <string name="phone_first_reconnect_description">检测到开盖后，在 5 秒内最多尝试两次回连手机。播放设备仍由智能切换决定。</string>
     <string name="heart_rate">心率</string>
     <string name="heart_rate_monitoring">测量心率</string>
     <string name="heart_rate_bpm">每分钟 %1$d 次</string>
