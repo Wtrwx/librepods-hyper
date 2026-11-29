@@ -57,6 +57,7 @@ class AACPManager {
             const val TIPI_3: Byte = 0x0C // Don't know this one
             const val SMART_ROUTING_RESP: Byte = 0x11
             const val SEND_CONNECTED_MAC: Byte = 0x14
+            const val DEVICE_INFO: Byte = 0x24
             const val AUDIO_SOURCE_2: Byte = 0x0C // seems redundant?
             const val CUSTOM_EQ: Byte = 0x63
         }
@@ -165,8 +166,10 @@ class AACPManager {
             // states Disconnected, Connecting, Connected, and Disconnecting.
             val connectionStatus: Int get() = info1.toInt() and 0xff
             val stateFlags: Int get() = info2.toInt() and 0xff
+            val isDisconnected: Boolean get() = connectionStatus == 0
+            val isConnecting: Boolean get() = connectionStatus == 1
             val isConnected: Boolean get() = connectionStatus == 2
-            val isConnectingOrConnected: Boolean get() = connectionStatus in 1..2
+            val isConnectingOrConnected: Boolean get() = isConnecting || isConnected
         }
 
         data class AirPodsInformation(
@@ -195,15 +198,15 @@ class AACPManager {
     var oldConnectedDevices: List<ConnectedDevice> = listOf()
         private set
 
-    var connectedDevices: List<ConnectedDevice> = listOf()
+    @Volatile var connectedDevices: List<ConnectedDevice> = listOf()
         private set
 
-    var audioSource: AudioSource? = null
+    @Volatile var audioSource: AudioSource? = null
         private set
 
     internal val heartRateProtocol = AirPodsHeartRateProtocol()
 
-    var fallbackOtherDeviceMacs: List<String> = listOf()
+    private var lastConnectionPriorityList: Pair<String, String>? = null
 
     var eqData = FloatArray(8)
         private set
@@ -649,6 +652,16 @@ class AACPManager {
         return sendDataPacket(packet)
     }
 
+    fun sendPhoneSourceType(socket: BluetoothSocket): Boolean =
+        sendPacket(createDataPacket(createPhoneSourceTypePacket()), expectedSocket = socket)
+
+    internal fun createPhoneSourceTypePacket(): ByteArray = byteArrayOf(
+        Opcodes.DEVICE_INFO, 0x00,
+        0x02, 0x00, // Source type information
+        0x01, 0x00, // One-byte value
+        0x01        // Phone source
+    )
+
     fun createSetFeatureFlagsPacket(): ByteArray {
         val opcode = byteArrayOf(Opcodes.SET_FEATURE_FLAGS, 0x00)
         val data = byteArrayOf(0xD7.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
@@ -955,21 +968,46 @@ class AACPManager {
         return sendDataPacket(createAddTiPiDevicePacket(selfMacAddress, targetMacAddress))
     }
 
-    fun sendConnectionPriorityList(selfMacAddress: String, peerMacAddress: String? = null): Boolean {
-        val packet = createConnectionPriorityListPacket(selfMacAddress, peerMacAddress) ?: return false
-        Log.d(TAG, "Sending Connection Priority List (0x14) self=$selfMacAddress, peer=${peerMacAddress ?: "wildcard"}")
-        return sendDataPacket(packet)
+    internal fun connectionPriorityOrder(selfMacAddress: String): Pair<String, String>? {
+        val self = normalizeSmartRoutingAddress(selfMacAddress) ?: return null
+        val devices = connectedDevices
+        if (devices.none { it.isConnected && it.mac.equals(self, ignoreCase = true) }) return null
+        val peers = devices.filter { it.isConnectingOrConnected }
+            .mapNotNull { normalizeSmartRoutingAddress(it.mac) }
+            .filterNot { it == self }
+            .distinct()
+        val source = audioSource?.takeIf { it.type != AudioSourceType.NONE }
+            ?.mac?.let(::normalizeSmartRoutingAddress)
+        val peer = source?.takeIf { it in peers } ?: peers.singleOrNull() ?: return null
+        // TiPi healing prefers the active route. Apple's connection-completed path
+        // puts the other host first when establishing the pair of candidates.
+        return if (source == self) self to peer else peer to self
     }
 
-    fun createConnectionPriorityListPacket(selfMacAddress: String, peerMacAddress: String? = null): ByteArray? {
-        val macRegex = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
-        if (!selfMacAddress.matches(macRegex)) return null
-        val targetPeer = peerMacAddress?.takeIf { it.matches(macRegex) } ?: "FF:FF:FF:FF:FF:FF"
-        val selfBytes = selfMacAddress.split(":").map { it.toInt(16).toByte() }.reversed().toByteArray()
-        val peerBytes = targetPeer.split(":").map { it.toInt(16).toByte() }.reversed().toByteArray()
-        val opcode = byteArrayOf(Opcodes.SEND_CONNECTED_MAC, 0x00)
-        val count = byteArrayOf(0x02)
-        return opcode + count + selfBytes + peerBytes
+    @Synchronized
+    fun updateConnectionPriorityList(selfMacAddress: String, socket: BluetoothSocket) {
+        val order = connectionPriorityOrder(selfMacAddress)
+        if (order == null) {
+            lastConnectionPriorityList = null
+            return
+        }
+        if (order == lastConnectionPriorityList) return
+        val (first, second) = order
+        val packet = createConnectionPriorityListPacket(first, second) ?: return
+        if (sendPacket(createDataPacket(packet), expectedSocket = socket)) {
+            lastConnectionPriorityList = order
+            Log.d(TAG, "Updated TiPi connection priority (0x14): $first, $second")
+        }
+    }
+
+    internal fun createConnectionPriorityListPacket(firstMacAddress: String, secondMacAddress: String): ByteArray? {
+        val first = normalizeSmartRoutingAddress(firstMacAddress) ?: return null
+        val second = normalizeSmartRoutingAddress(secondMacAddress) ?: return null
+        if (first == second) return null
+        val addresses = listOf(first, second).flatMap { address ->
+            address.split(":").asReversed().map { it.toInt(16).toByte() }
+        }
+        return byteArrayOf(Opcodes.SEND_CONNECTED_MAC, 0x00, 0x02) + addresses.toByteArray()
     }
 
     fun createAddTiPiDevicePacket(selfMacAddress: String, targetMacAddress: String): ByteArray =
@@ -1171,6 +1209,7 @@ class AACPManager {
         )
     }
 
+    @Synchronized
     fun disconnected() {
         Log.d(TAG, "Disconnected, clearing state")
         controlCommandStatusList.clear()
@@ -1179,6 +1218,7 @@ class AACPManager {
         oldConnectedDevices = listOf()
         connectedDevices = listOf()
         audioSource = null
+        lastConnectionPriorityList = null
         heartRateProtocol.reset()
     }
 

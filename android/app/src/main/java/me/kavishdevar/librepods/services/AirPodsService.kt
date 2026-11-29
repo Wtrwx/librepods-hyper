@@ -149,7 +149,6 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.time.Duration.Companion.milliseconds
 
 private const val TAG = "AirPodsService"
-private const val LAST_OTHER_DEVICE_MACS_PREF = "last_other_device_macs"
 
 object ServiceManager {
     private var service: AirPodsService? = null
@@ -180,6 +179,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private var lastAacpControlRefreshAt = 0L
     private val routingState = SmartRoutingState(SystemClock::elapsedRealtime)
     private val routingArbitrator = SmartRoutingArbitrator(SystemClock::elapsedRealtime)
+    private val tipiHandoffRecovery = TiPiHandoffRecovery(SystemClock::elapsedRealtime)
     private data class NegotiatedTakeover(
         val requestId: Long, val generation: Long, val context: String, val socket: BluetoothSocket,
         val localPlaybackIntent: Boolean
@@ -615,7 +615,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 putString("self_mac_address", localMac)
             }
         }
-        restoreFallbackOtherDeviceMacs()
 
         ServiceManager.setService(this)
         startForegroundNotification()
@@ -855,6 +854,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         val serviceIntentFilter = IntentFilter().apply {
             addAction("android.bluetooth.device.action.ACL_CONNECTED")
             addAction("android.bluetooth.device.action.ACL_DISCONNECTED")
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECT_REQUESTED)
             addAction("android.bluetooth.device.action.BOND_STATE_CHANGED")
             addAction("android.bluetooth.device.action.NAME_CHANGED")
             addAction("android.bluetooth.adapter.action.CONNECTION_STATE_CHANGED")
@@ -1351,7 +1351,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 // NONE is an intermediate routing state, not a grant of ownership.
                 if (localMac.isBlank() || currentSource.type == AACPManager.Companion.AudioSourceType.NONE) return@runRoutingAction
                 if (!currentSource.mac.equals(localMac, ignoreCase = true)) {
-                    rememberOtherDeviceMacs(listOf(currentSource.mac))
                     yieldToRemote("AACP audio source is remote", explicitHandoff = false)
                 } else {
                     routingState.confirmLocalSource()
@@ -1368,6 +1367,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         refreshAacpControlSession("audio source returned to this phone")
                     }
                 }
+                refreshConnectionPriorityList()
                 }
             }
 
@@ -1376,13 +1376,21 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             }
 
             override fun onConnectedDevicesReceived(connectedDevices: List<AACPManager.Companion.ConnectedDevice>) {
+                val session = aacpSessionId
+                val socket = BluetoothConnectionManager.aacpSocket
+                if (socket != null && isCurrentAacpSocket(socket) && session == aacpSessionId) {
+                    tipiHandoffRecovery.observe(
+                        session, socket.remoteDevice.address, localMac,
+                        aacpManager.oldConnectedDevices, connectedDevices
+                    )
+                }
+                refreshConnectionPriorityList()
                 for (device in connectedDevices) {
                     Log.d(
                         "AirPodsParser",
                         "TiPi device: ${device.mac}, connectionStatus: ${device.connectionStatus}, stateFlags: ${device.stateFlags}"
                     )
                 }
-                rememberOtherDeviceMacs(connectedDevices.map { it.mac })
                 val peersToAnnounce = connectedDevices.filter { newDevice ->
                     val oldDevice =
                         aacpManager.oldConnectedDevices.find { oldDevice ->
@@ -1406,9 +1414,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         TAG,
                         "Sending new Tipi packet for device ${device.mac}, and sending media info to the device"
                     )
-                    if (localMac.isNotBlank()) {
-                        aacpManager.sendConnectionPriorityList(localMac, device.mac)
-                    }
                     aacpManager.sendMediaInformationNewDevice(
                         selfMacAddress = localMac, targetMacAddress = device.mac,
                         streamingState = canUseLocalAudioRoute() && MediaController.getMusicActive()
@@ -1773,7 +1778,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             "takeover_when_media_start" -> config.takeoverWhenMediaStart =
                 preferences.getBoolean(key, true)
 
-            "automatic_connection_ctrl_cmd" -> updateTipiScore(force = true)
+            "automatic_connection_ctrl_cmd" -> {
+                if (!preferences.getBoolean(key, true)) tipiHandoffRecovery.cancel()
+                updateTipiScore(force = true)
+            }
 
             "left_single_press_action" -> {
                 config.leftSinglePressAction = StemAction.fromString(
@@ -2810,6 +2818,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private val bluetoothReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
         override fun onReceive(context: Context?, intent: Intent) {
+            val action = intent.action
+            if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) != BluetoothAdapter.STATE_ON) {
+                    tipiHandoffRecovery.cancel()
+                }
+                return
+            }
             val bluetoothDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(
                     "android.bluetooth.device.extra.DEVICE", BluetoothDevice::class.java
@@ -2817,15 +2832,18 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             } else {
                 intent.getParcelableExtra("android.bluetooth.device.extra.DEVICE") as BluetoothDevice?
             }
-            val action = intent.action
             val context = context?.applicationContext
             val name = context?.getSharedPreferences("settings", MODE_PRIVATE)
                 ?.getString("name", bluetoothDevice?.name)
             if (bluetoothDevice != null && !action.isNullOrEmpty()) {
                 Log.d(TAG, "Received bluetooth connection broadcast: action=$action")
                 val uuid = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a")
+                val transport = intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, -1)
 
                 if (BluetoothDevice.ACTION_ACL_CONNECTED == action) {
+                    if (transport != BluetoothDevice.TRANSPORT_LE && isKnownAirPodsDevice(bluetoothDevice)) {
+                        tipiHandoffRecovery.cancel()
+                    }
                     if (isKnownAirPodsDevice(bluetoothDevice) || bluetoothDevice.uuids?.contains(uuid) == true) {
                         val intent = Intent(AirPodsNotifications.AIRPODS_CONNECTION_DETECTED)
                         intent.putExtra("name", name)
@@ -2845,8 +2863,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         intent.putExtra("device", bluetoothDevice)
                         context?.sendBroadcast(intent)
                     }
+                } else if (BluetoothDevice.ACTION_ACL_DISCONNECT_REQUESTED == action &&
+                    transport != BluetoothDevice.TRANSPORT_LE && isKnownAirPodsDevice(bluetoothDevice)) {
+                    tipiHandoffRecovery.cancel()
                 } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED == action &&
                     isKnownAirPodsDevice(bluetoothDevice)) {
+                    if (transport == BluetoothDevice.TRANSPORT_BREDR) scheduleTiPiReconnect(bluetoothDevice)
                     BluetoothConnectionManager.aacpSocket?.let { finishAacpSession(it, "ACL disconnected") }
                 } else if ("android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED" == action &&
                     bluetoothDevice.address.equals(this@AirPodsService.device?.address, ignoreCase = true)) {
@@ -2855,8 +2877,22 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         MediaController.resumeAfterRouteConfirmation()
                     }
                 } else if (BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED == action &&
-                    intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) == BluetoothProfile.STATE_CONNECTED &&
                     isKnownAirPodsDevice(bluetoothDevice)) {
+                    val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                    val previous = intent.getIntExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, -1)
+                    if (state == BluetoothProfile.STATE_DISCONNECTING) {
+                        tipiHandoffRecovery.onProfileDisconnecting(aacpSessionId, bluetoothDevice.address)
+                    } else if (state == BluetoothProfile.STATE_DISCONNECTED &&
+                        (previous == BluetoothProfile.STATE_CONNECTED ||
+                            previous == BluetoothProfile.STATE_DISCONNECTING)
+                    ) {
+                        tipiHandoffRecovery.onProfileLost(
+                            aacpSessionId, bluetoothDevice.address,
+                            wasDisconnecting = previous == BluetoothProfile.STATE_DISCONNECTING
+                        )
+                    }
+                    if (state != BluetoothProfile.STATE_CONNECTED) return
+                    tipiHandoffRecovery.cancel()
                     // Reconnecting profiles on an existing ACL may produce no new
                     // ACL_CONNECTED/UUID broadcast. Rebuild the control channel too.
                     if (BluetoothConnectionManager.aacpSocket?.isConnected != true) {
@@ -2925,37 +2961,6 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         val normalized = normalizeSmartRoutingAddress(mac) ?: return null
         if (localMac.isNotBlank() && normalized.equals(localMac, ignoreCase = true)) return null
         return normalized
-    }
-
-    private fun parseFallbackOtherDeviceMacs(): List<String> {
-        return sharedPreferences.getString(LAST_OTHER_DEVICE_MACS_PREF, "")
-            ?.split(",")
-            ?.mapNotNull { normalizeOtherDeviceMac(it) }
-            ?.distinctBy { it.uppercase() }
-            ?: emptyList()
-    }
-
-    private fun restoreFallbackOtherDeviceMacs() {
-        val rememberedMacs = parseFallbackOtherDeviceMacs()
-        aacpManager.fallbackOtherDeviceMacs = rememberedMacs
-        if (rememberedMacs.isNotEmpty()) {
-            Log.d(TAG, "Restored fallback other device MACs: ${rememberedMacs.joinToString()}")
-        }
-    }
-
-    private fun rememberOtherDeviceMacs(macs: List<String>) {
-        val newMacs = macs.mapNotNull { normalizeOtherDeviceMac(it) }
-        if (newMacs.isEmpty()) return
-
-        val merged = (newMacs + parseFallbackOtherDeviceMacs())
-            .distinctBy { it.uppercase() }
-            .take(5)
-
-        aacpManager.fallbackOtherDeviceMacs = merged
-        sharedPreferences.edit {
-            putString(LAST_OTHER_DEVICE_MACS_PREF, merged.joinToString(","))
-        }
-        Log.d(TAG, "Remembered fallback other device MACs: ${merged.joinToString()}")
     }
 
     private fun reinforceLocalPlaybackRoute(reason: String) {
@@ -3189,10 +3194,70 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         return savedMac.isNotBlank() && candidate.address.equals(savedMac, ignoreCase = true)
     }
 
+    @SuppressLint("MissingPermission")
+    private fun canRequestTiPiReconnect(
+        adapter: BluetoothAdapter, target: BluetoothDevice, session: Long
+    ): Boolean =
+        !destroyed && aacpSessionId == session && BluetoothConnectionManager.aacpSocket == null &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
+            adapter.state == BluetoothAdapter.STATE_ON && target.bondState == BluetoothDevice.BOND_BONDED &&
+            isKnownAirPodsDevice(target) && sharedPreferences.getBoolean("automatic_connection_ctrl_cmd", true) &&
+            XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false)
+
+    @SuppressLint("MissingPermission")
+    private fun scheduleTiPiReconnect(target: BluetoothDevice) {
+        val session = aacpSessionId
+        if (!tipiHandoffRecovery.onClassicLinkLost(session, target.address)) return
+        Log.d("SmartRouting", "TiPi handoff ACL lost; checking for recovery session=$session")
+        routingScope.launch {
+            delay(TiPiHandoffRecovery.RECONNECT_DELAY_MS)
+            val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return@launch
+            try {
+                if (!canRequestTiPiReconnect(adapter, target, session)) {
+                    Log.d("SmartRouting", "TiPi handoff reconnect cancelled before profile lookup session=$session")
+                    return@launch
+                }
+                val proxyRequested = adapter.getProfileProxy(applicationContext, object : BluetoothProfile.ServiceListener {
+                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                        try {
+                            if (!canRequestTiPiReconnect(adapter, target, session)) return
+                            val state = proxy.getConnectionState(target)
+                            if (state != BluetoothProfile.STATE_DISCONNECTED) {
+                                Log.d("SmartRouting", "TiPi handoff reconnect skipped with profile state=$state session=$session")
+                                return
+                            }
+                            if (!tipiHandoffRecovery.claimReconnect(session, target.address)) {
+                                Log.d("SmartRouting", "TiPi handoff recovery no longer eligible session=$session")
+                                return
+                            }
+                            val requested = requestProfileConnection(proxy, target)
+                            Log.d("SmartRouting", "TiPi handoff A2DP reconnect requested=$requested session=$session")
+                        } catch (e: Exception) {
+                            Log.w("SmartRouting", "TiPi handoff A2DP reconnect failed: ${e.cause?.message ?: e.message}")
+                        } finally {
+                            adapter.closeProfileProxy(profile, proxy)
+                        }
+                    }
+
+                    override fun onServiceDisconnected(profile: Int) {}
+                }, BluetoothProfile.A2DP)
+                if (!proxyRequested) Log.w("SmartRouting", "TiPi handoff A2DP profile unavailable session=$session")
+            } catch (e: Exception) {
+                Log.w("SmartRouting", "Unable to request A2DP for TiPi handoff: ${e.message}")
+            }
+        }
+    }
+
     private fun isCurrentAacpSocket(socket: BluetoothSocket): Boolean =
         !destroyed && BluetoothConnectionManager.aacpSocket === socket && socket.isConnected
 
-    private fun applyAutomaticConnectionPreference(socket: BluetoothSocket) {
+    private fun refreshConnectionPriorityList() {
+        val socket = BluetoothConnectionManager.aacpSocket ?: return
+        if (!isCurrentAacpSocket(socket)) return
+        aacpManager.updateConnectionPriorityList(localMac, socket)
+    }
+
+    private fun initializeSmartRoutingSession(socket: BluetoothSocket) {
         if (!isCurrentAacpSocket(socket) ||
             !XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false)) return
         val enabled = sharedPreferences.getBoolean("automatic_connection_ctrl_cmd", true)
@@ -3204,12 +3269,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         )
         Log.d("SmartRouting", "Automatic connection preference sent=$sent enabled=$enabled session=$aacpSessionId")
 
-        if (localMac.isNotBlank()) {
-            val peerMac = aacpManager.otherDeviceMacs(localMac).firstOrNull()
-                ?: parseFallbackOtherDeviceMacs().firstOrNull()
-            aacpManager.sendConnectionPriorityList(localMac, peerMac)
-        }
-
+        // iOS sends Device Info during AACP setup so the earbuds know the source type before a handoff.
+        val sourceTypeSent = aacpManager.sendPhoneSourceType(socket)
+        Log.d("SmartRouting", "Phone source type sent=$sourceTypeSent session=$aacpSessionId")
+        refreshConnectionPriorityList()
         updateTipiScore(force = true)
     }
 
@@ -3394,7 +3457,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
                     aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
-                    applyAutomaticConnectionPreference(socket)
+                    initializeSmartRoutingSession(socket)
                     if (!handleIncomingCallOnceConnected) startHeadTracking() else handleIncomingCall()
                     Handler(Looper.getMainLooper()).postDelayed({
                         if (!isCurrentAacpSocket(socket)) return@postDelayed
@@ -3593,6 +3656,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun disconnectAudio(context: Context, device: BluetoothDevice?) {
+        if (device != null && isKnownAirPodsDevice(device)) tipiHandoffRecovery.cancel()
         val generation = routingState.generation
         val bluetoothAdapter = context.getSystemService(BluetoothManager::class.java).adapter
         if (checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED") == PackageManager.PERMISSION_GRANTED) {
@@ -3660,6 +3724,15 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         HiddenApiBypass.invoke(proxy.javaClass, proxy, "getActiveDevice") as? BluetoothDevice
     }
 
+    private fun requestProfileConnection(proxy: BluetoothProfile, device: BluetoothDevice): Boolean {
+        val result = try {
+            proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, device)
+        } catch (_: NoSuchMethodException) {
+            HiddenApiBypass.invoke(proxy.javaClass, proxy, "connect", device)
+        }
+        return result == true
+    }
+
     private fun setProfileActiveDevice(proxy: BluetoothProfile, device: BluetoothDevice?, profileName: String): Boolean {
         if (device == null) {
             Log.d(TAG, "not setting $profileName active device, device is null")
@@ -3721,7 +3794,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         } else if (profile == BluetoothProfile.HEADSET) return
                         // UNKNOWN/errors are not DISCONNECTED. Do not reconnect an already-live profile.
                         if (state == BluetoothProfile.STATE_DISCONNECTED) {
-                            proxy.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(proxy, target)
+                            requestProfileConnection(proxy, target)
                         } else if (state == BluetoothProfile.STATE_CONNECTED && canUseLocalAudioRoute(generation)) {
                             val active = setProfileActiveDevice(proxy, target, if (profile == BluetoothProfile.A2DP) "A2DP" else "HEADSET")
                             if (profile == BluetoothProfile.A2DP && routingState.consumeResume(generation, active)) {
@@ -3843,6 +3916,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
 
     @SuppressLint("MissingPermission")
     fun reconnectFromSavedMac() {
+        tipiHandoffRecovery.cancel()
         beginLocalRoute("manual reconnect")
         val bluetoothAdapter = getSystemService(BluetoothManager::class.java).adapter
         device = bluetoothAdapter.bondedDevices.find {

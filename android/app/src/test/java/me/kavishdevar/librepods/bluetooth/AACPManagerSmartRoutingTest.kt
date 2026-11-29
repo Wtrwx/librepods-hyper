@@ -10,6 +10,15 @@ class AACPManagerSmartRoutingTest {
         SmartRoutingMessage.createPacket(mac, fields).also { it[0] = 0x11 })
     private fun state(fields: Map<String, Any?>) = parseSmartRoutingPlaybackState(SmartRoutingMessage.decode(incoming(fields)))
 
+    private fun addressBytes(address: String) = address.split(":").map { it.toInt(16).toByte() }.toByteArray()
+
+    private fun tipiTable(manager: AACPManager, vararg entries: Pair<String, Int>): ByteArray {
+        val body = entries.flatMap { (address, status) ->
+            (addressBytes(address) + byteArrayOf(status.toByte(), 0)).asList()
+        }.toByteArray()
+        return manager.createDataPacket(byteArrayOf(0x2e, 0, 1, 0, entries.size.toByte()) + body)
+    }
+
     @Test fun fullIntegerCategoriesAreDecodedRatherThanTheirTypeTags() {
         for (category in listOf(0, 100, 301, 501, 12345)) {
             assertEquals(category, state(mapOf("otherDeviceAudioCategory" to category)).otherDeviceAudioCategory)
@@ -84,10 +93,18 @@ class AACPManagerSmartRoutingTest {
         assertEquals(1, callbacks)
     }
 
+    @Test fun sourceTypeAnnouncementMatchesIPhoneDeviceInfo() {
+        val manager = AACPManager()
+        assertArrayEquals(
+            byteArrayOf(0x04, 0, 0x04, 0, 0x24, 0, 2, 0, 1, 0, 1),
+            manager.createDataPacket(manager.createPhoneSourceTypePacket())
+        )
+    }
+
     @Test fun connectionPriorityListPacketFormatMatchesAppleHardwareContract() {
         val manager = AACPManager()
-        val selfMac = "A4:C7:88:6C:C4:73"
-        val peerMac = "70:3C:69:45:A1:AB"
+        val selfMac = "02:11:22:33:44:55"
+        val peerMac = "06:77:88:99:AA:BB"
         val p1 = manager.createConnectionPriorityListPacket(selfMac, peerMac)
         assertNotNull(p1)
         assertEquals(15, p1!!.size)
@@ -95,18 +112,30 @@ class AACPManagerSmartRoutingTest {
         assertEquals(0x14.toByte(), p1[0])
         assertEquals(0x00.toByte(), p1[1])
         assertEquals(0x02.toByte(), p1[2])
-        // self MAC reversed: 73 C4 6C 88 C7 A4
-        val expectedSelfRev = byteArrayOf(0x73.toByte(), 0xC4.toByte(), 0x6C.toByte(), 0x88.toByte(), 0xC7.toByte(), 0xA4.toByte())
+        val expectedSelfRev = byteArrayOf(0x55, 0x44, 0x33, 0x22, 0x11, 0x02)
         assertArrayEquals(expectedSelfRev, p1.copyOfRange(3, 9))
-        // peer MAC reversed: AB A1 45 69 3C 70
-        val expectedPeerRev = byteArrayOf(0xAB.toByte(), 0xA1.toByte(), 0x45.toByte(), 0x69.toByte(), 0x3C.toByte(), 0x70.toByte())
+        val expectedPeerRev = byteArrayOf(0xBB.toByte(), 0xAA.toByte(), 0x99.toByte(), 0x88.toByte(), 0x77, 0x06)
         assertArrayEquals(expectedPeerRev, p1.copyOfRange(9, 15))
 
-        // Wildcard peer fallback
-        val p2 = manager.createConnectionPriorityListPacket(selfMac, null)
-        assertNotNull(p2)
-        assertEquals(15, p2!!.size)
-        assertArrayEquals(expectedSelfRev, p2.copyOfRange(3, 9))
-        assertArrayEquals(ByteArray(6) { 0xFF.toByte() }, p2.copyOfRange(9, 15))
+        assertNull(manager.createConnectionPriorityListPacket(selfMac, "FF:FF:FF:FF:FF:FF"))
+        assertNull(manager.createConnectionPriorityListPacket(selfMac, selfMac.lowercase()))
+    }
+
+    @Test fun priorityUsesLivePeerBeforeItBecomesConnected() {
+        val manager = AACPManager()
+        val connecting = "06:77:88:99:AA:BB"
+        val old = "0A:20:30:40:50:60"
+        manager.receivePacket(tipiTable(manager, mac to 2, old to 0))
+        assertNull(manager.connectionPriorityOrder(mac))
+
+        manager.receivePacket(tipiTable(manager, mac to 2, old to 0, connecting to 1))
+        assertEquals(connecting to mac, manager.connectionPriorityOrder(mac))
+
+        val localMedia = byteArrayOf(0x0e, 0) + addressBytes(mac).reversedArray() + byteArrayOf(2)
+        manager.receivePacket(manager.createDataPacket(localMedia))
+        assertEquals(mac to connecting, manager.connectionPriorityOrder(mac))
+
+        manager.receivePacket(tipiTable(manager, mac to 0, connecting to 1))
+        assertNull(manager.connectionPriorityOrder(mac))
     }
 }
