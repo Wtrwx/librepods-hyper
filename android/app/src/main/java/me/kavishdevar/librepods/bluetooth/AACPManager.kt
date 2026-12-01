@@ -57,6 +57,7 @@ class AACPManager {
             const val TIPI_3: Byte = 0x0C // Don't know this one
             const val SMART_ROUTING_RESP: Byte = 0x11
             const val SEND_CONNECTED_MAC: Byte = 0x14
+            const val COMMAND_RESPONSE: Byte = 0x40
             const val DEVICE_INFO: Byte = 0x24
             const val AUDIO_SOURCE_2: Byte = 0x0C // seems redundant?
             const val CUSTOM_EQ: Byte = 0x63
@@ -321,8 +322,8 @@ class AACPManager {
         return payload
     }
 
-    fun sendDataPacket(data: ByteArray): Boolean {
-        return sendPacket(createDataPacket(data))
+    fun sendDataPacket(data: ByteArray, expectedSocket: BluetoothSocket? = null): Boolean {
+        return sendPacket(createDataPacket(data), expectedSocket = expectedSocket)
     }
 
     fun sendControlCommand(identifier: Byte, value: ByteArray): Boolean {
@@ -353,13 +354,13 @@ class AACPManager {
         return sendDataPacket(controlPacket)
     }
 
-    fun sendControlCommand(identifier: Byte, value: Int): Boolean {
+    fun sendControlCommand(identifier: Byte, value: Int, expectedSocket: BluetoothSocket? = null): Boolean {
         val controlPacket = createControlCommandPacket(identifier, byteArrayOf(value.toByte()))
         setControlCommandStatusValue(
             ControlCommandIdentifiers.fromByte(identifier) ?: return false,
             byteArrayOf(value.toByte())
         )
-        return sendDataPacket(controlPacket)
+        return sendDataPacket(controlPacket, expectedSocket = expectedSocket)
     }
 
     fun parseProximityKeysResponse(data: ByteArray): Map<ProximityKeyType, ByteArray> {
@@ -539,6 +540,17 @@ class AACPManager {
                 oldConnectedDevices = connectedDevices
                 connectedDevices = devices
                 callback?.onConnectedDevicesReceived(connectedDevices)
+            }
+
+            Opcodes.COMMAND_RESPONSE -> {
+                if (packet.size >= 12 && packet[6] == Opcodes.SEND_CONNECTED_MAC && packet[7] == 0.toByte()) {
+                    val status = packet.copyOfRange(8, 12)
+                    if (status.any { it != 0.toByte() }) {
+                        synchronized(this) { lastConnectionPriorityList = null }
+                        Log.w(TAG, "TiPi connection priority (0x14) rejected: ${status.toHexString()}")
+                    }
+                }
+                callback?.onUnknownPacketReceived(packet)
             }
 
             Opcodes.SMART_ROUTING_RESP -> {
@@ -986,18 +998,23 @@ class AACPManager {
 
     @Synchronized
     fun updateConnectionPriorityList(selfMacAddress: String, socket: BluetoothSocket) {
+        updateConnectionPriorityList(selfMacAddress) { sendPacket(it, expectedSocket = socket) }
+    }
+
+    @Synchronized
+    internal fun updateConnectionPriorityList(selfMacAddress: String, send: (ByteArray) -> Boolean): Boolean {
         val order = connectionPriorityOrder(selfMacAddress)
         if (order == null) {
             lastConnectionPriorityList = null
-            return
+            return false
         }
-        if (order == lastConnectionPriorityList) return
+        if (order == lastConnectionPriorityList) return false
         val (first, second) = order
-        val packet = createConnectionPriorityListPacket(first, second) ?: return
-        if (sendPacket(createDataPacket(packet), expectedSocket = socket)) {
-            lastConnectionPriorityList = order
-            Log.d(TAG, "Updated TiPi connection priority (0x14): $first, $second")
-        }
+        val packet = createConnectionPriorityListPacket(first, second) ?: return false
+        if (!send(createDataPacket(packet))) return false
+        lastConnectionPriorityList = order
+        Log.d(TAG, "Updated TiPi connection priority (0x14): $first, $second")
+        return true
     }
 
     internal fun createConnectionPriorityListPacket(firstMacAddress: String, secondMacAddress: String): ByteArray? {

@@ -37,4 +37,52 @@ class XiaomiExactBatteryTest {
             assertSame(original, XiaomiExactBattery("AA", true, 1, 2, 3).overlay(original))
         }
     }
+
+    @Test fun synthesizesKnownOs4DisplaySchema() {
+        val battery = XiaomiExactBattery("AA", true, 93, 94, 47,
+            leftCharging = true, caseCharging = true, rightWearing = true)
+        assertArrayEquals(
+            arrayOf("false", "93", "true", "94", "47", "true", "false", "true", "2720", "true"),
+            battery.synthesizeOs4State("2720"),
+        )
+    }
+
+    @Test fun unknownLevelsCannotAppearAsCharging() {
+        val battery = XiaomiExactBattery("AA", true, -1, 255, 0,
+            leftCharging = true, rightCharging = true, caseCharging = true)
+        assertArrayEquals(
+            arrayOf("false", "-", "false", "-", "0", "false", "false", "true", "2720", "true"),
+            battery.synthesizeOs4State("2720"),
+        )
+    }
+
+    @Test fun synthesisRequiresLiveBatteryAndRealProductType() {
+        val battery = XiaomiExactBattery("AA", true, 93, 94, 47)
+        assertNull(battery.copy(connected = false).synthesizeOs4State("2720"))
+        assertNull(battery.synthesizeOs4State(null))
+        assertNull(battery.synthesizeOs4State(" "))
+        assertNull(battery.copy(left = -1, right = 101, case = 255).synthesizeOs4State("2720"))
+    }
+
+    @Test fun wearRequiresTwoValidReportBytes() {
+        val battery = XiaomiExactBattery("AA", true, 93, 94, 47)
+        mapOf("0000" to "02", "0001" to "01", "0200" to "01", "0202" to "00").forEach { (raw, formatted) ->
+            assertEquals(raw, XiaomiExactBattery.validRawWear(raw))
+            assertEquals(formatted, battery.copy(wearRaw = raw).formattedWear())
+        }
+        listOf(null, "", "00", "000000", "0300", "0003", "00ff", " 000").forEach { raw ->
+            assertNull(XiaomiExactBattery.validRawWear(raw))
+            assertNull(battery.copy(wearRaw = raw).formattedWear())
+        }
+    }
+
+    @Test fun stockAncProjectionRequiresAValidReport() {
+        val battery = XiaomiExactBattery("AA", true, 93, 94, 47)
+        mapOf(1 to "01", 2 to "02", 3 to "03", 4 to "02").forEach { (raw, projected) ->
+            assertEquals(projected, battery.copy(reportedAnc = raw).airRepositoryAncValue())
+        }
+        listOf(null, -1, 0, 5).forEach { raw ->
+            assertNull(battery.copy(reportedAnc = raw).airRepositoryAncValue())
+        }
+    }
 }

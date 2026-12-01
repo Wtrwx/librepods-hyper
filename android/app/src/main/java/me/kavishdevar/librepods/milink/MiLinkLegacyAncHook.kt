@@ -80,12 +80,12 @@ internal class MiLinkLegacyAncHook private constructor(
         }
 
         module.hook(constructor).intercept { chain ->
-            chain.proceed().also { presenter ->
-                if (presenter != null) {
-                    entries[presenter] = Entry()
-                    (detailField.get(presenter) as? View)?.let { initialize(it.context) }
-                }
+            val result = chain.proceed()
+            chain.thisObject?.let { presenter ->
+                entries[presenter] = Entry()
+                (detailField.get(presenter) as? View)?.let { initialize(it.context) }
             }
+            result
         }
         module.hook(updateMode).intercept { chain ->
             val presenter = chain.thisObject ?: return@intercept chain.proceed()

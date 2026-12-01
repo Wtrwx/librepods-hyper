@@ -138,4 +138,55 @@ class AACPManagerSmartRoutingTest {
         manager.receivePacket(tipiTable(manager, mac to 0, connecting to 1))
         assertNull(manager.connectionPriorityOrder(mac))
     }
+
+    @Test fun priorityWaitsUntilLocalHostIsConnected() {
+        val manager = AACPManager()
+        val peer = "06:77:88:99:AA:BB"
+        val joining = tipiTable(manager, peer to 2, mac to 1)
+        val connected = tipiTable(manager, peer to 2, mac to 2)
+        val localMedia = manager.createDataPacket(
+            byteArrayOf(0x0e, 0) + addressBytes(mac).reversedArray() + byteArrayOf(2)
+        )
+        manager.receivePacket(joining)
+        assertNull(manager.connectionPriorityOrder(mac))
+
+        manager.receivePacket(connected)
+        assertEquals(peer to mac, manager.connectionPriorityOrder(mac))
+        manager.receivePacket(localMedia)
+        assertEquals(mac to peer, manager.connectionPriorityOrder(mac))
+
+        manager.receivePacket(joining)
+        assertNull(manager.connectionPriorityOrder(mac))
+    }
+
+    @Test fun rejectedPriorityResponseClearsCachedOrder() {
+        val manager = AACPManager()
+        val peer = "06:77:88:99:AA:BB"
+        val sent = mutableListOf<ByteArray>()
+        val unknown = mutableListOf<ByteArray>()
+        manager.setPacketCallback(Proxy.newProxyInstance(
+            AACPManager.PacketCallback::class.java.classLoader, arrayOf(AACPManager.PacketCallback::class.java)
+        ) { _, method, args ->
+            if (method.name == "onUnknownPacketReceived") unknown += args!![0] as ByteArray
+            null
+        } as AACPManager.PacketCallback)
+        fun update() = manager.updateConnectionPriorityList(mac) { sent += it; true }
+
+        manager.receivePacket(tipiTable(manager, peer to 2, mac to 2))
+        assertTrue(update())
+        assertFalse(update())
+
+        manager.receivePacket(manager.createDataPacket(byteArrayOf(0x40, 0, 0x14, 0, 0, 0, 0, 0)))
+        assertFalse(update())
+        manager.receivePacket(manager.createDataPacket(byteArrayOf(0x40, 0, 0x24, 0, 0x72, 0, 0x65, 0)))
+        assertFalse(update())
+
+        val rejection = manager.createDataPacket(byteArrayOf(0x40, 0, 0x14, 0, 0x72, 0, 0x65, 0))
+        manager.receivePacket(rejection)
+        assertArrayEquals(rejection, unknown.last())
+        assertEquals(1, sent.size)
+        assertTrue(update())
+        assertEquals(2, sent.size)
+        assertArrayEquals(sent[0], sent[1])
+    }
 }

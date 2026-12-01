@@ -7,6 +7,7 @@ import android.content.ContentProvider
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
@@ -26,6 +27,7 @@ import me.kavishdevar.librepods.milink.MiLinkAirPodsHook
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.result.MethodData
 import java.lang.reflect.Method
+import java.util.function.Consumer
 
 private const val TAG = "LibrePodsHook"
 private const val XIAOMI_AIRPODS_AACP_PSM = 0x1001
@@ -610,74 +612,74 @@ class KotlinModule: XposedModule() {
     }
 
     private fun hookSettingsController(param: PackageLoadedParam, className: String) {
-        log(Log.INFO, TAG, "Settings app detected, hooking Bluetooth icon handling")
-        try {
-            val headerControllerClass = Class.forName(className, false, param.defaultClassLoader)
-            val updateIconMethod = headerControllerClass.getDeclaredMethod(
-                "updateIcon",
-                ImageView::class.java,
-                String::class.java
-            )
-
-            hook(updateIconMethod).intercept { chain ->
-                try {
-                    log(Log.INFO, TAG, "Bluetooth icon hook called with args: ${chain.args.joinToString(", ")}")
-                    val imageView = chain.args[0] as? ImageView
-                    val iconUri = chain.args[1] as? String
-
-                    if (imageView == null || iconUri == null) {
-                        return@intercept chain.proceed()
-                    }
-
-                    val uri = iconUri.toUri()
-                    if (!uri.toString().startsWith("android.resource://me.kavishdevar.librepods")) {
-                        return@intercept chain.proceed()
-                    }
-
-                    log(Log.INFO, TAG, "Handling AirPods icon URI: $uri")
-
-                    Handler(Looper.getMainLooper()).post {
-                        try {
-                            val context = imageView.context
-                            val packageName = uri.authority ?: return@post
-                            val packageContext = context.createPackageContext(
-                                packageName,
-                                Context.CONTEXT_IGNORE_SECURITY
-                            )
-
-                            val resPath = uri.pathSegments
-                            if (resPath.size >= 2 && resPath[0] == "drawable") {
-                                val resourceName = resPath[1]
-                                val resourceId = packageContext.resources.getIdentifier(
-                                    resourceName, "drawable", packageName
-                                )
-
-                                if (resourceId != 0) {
-                                    val drawable = packageContext.resources.getDrawable(
-                                        resourceId, packageContext.theme
-                                    )
-                                    imageView.setImageDrawable(drawable)
-                                    imageView.alpha = 1.0f
-                                    log(Log.INFO, TAG, "Successfully loaded icon from resource: $resourceName")
-                                } else {
-                                    log(Log.ERROR, TAG, "Resource not found: $resourceName")
-                                }
-                            }
-                        } catch (e: Exception) {
-                            log(Log.ERROR, TAG, "Error loading resource from URI $uri: ${e.message}")
-                        }
-                    }
-                    null
-                } catch (e: Exception) {
-                    log(Log.ERROR, TAG, "Error in Bluetooth icon hook: ${e.message}")
-                    chain.proceed()
-                }
+        val controller = runCatching { Class.forName(className, false, param.defaultClassLoader) }
+            .onFailure { log(Log.WARN, TAG, "Bluetooth icon controller unavailable: ${it.message}") }
+            .getOrNull() ?: return
+        val main = Handler(Looper.getMainLooper())
+        val imageViewHooked = installSettingsIconHook(controller, "updateIcon", ImageView::class.java, String::class.java) { method ->
+            hook(method).intercept { chain ->
+                val view = chain.args[0] as? ImageView ?: return@intercept chain.proceed()
+                val drawable = loadLibrePodsIcon(view.context, chain.args[1] as? String)
+                    ?: return@intercept chain.proceed()
+                if (!main.post {
+                        view.setImageDrawable(drawable)
+                        view.alpha = 1.0f
+                    }) return@intercept chain.proceed()
+                null
             }
-
-            log(Log.INFO, TAG, "Successfully hooked updateIcon method in Bluetooth settings")
-        } catch (e: Exception) {
-            log(Log.ERROR, TAG, "Failed to hook Bluetooth icon handler: ${e.message}")
         }
+        val consumerHooked = installSettingsIconHook(controller, "loadIcon", Int::class.javaPrimitiveType!!,
+            String::class.java, Consumer::class.java) { method ->
+            val contextField = generateSequence(controller) { it.superclass }.firstNotNullOfOrNull { owner ->
+                runCatching { owner.getDeclaredField("mContext") }.getOrNull()?.takeIf {
+                    Context::class.java.isAssignableFrom(it.type)
+                }
+            }?.apply { isAccessible = true }
+            hook(method).intercept { chain ->
+                val context = runCatching { contextField?.get(chain.thisObject) as? Context }.getOrNull()
+                    ?: return@intercept chain.proceed()
+                @Suppress("UNCHECKED_CAST")
+                val consumer = chain.args[2] as? Consumer<Drawable> ?: return@intercept chain.proceed()
+                val drawable = loadLibrePodsIcon(context, chain.args[1] as? String)
+                    ?: return@intercept chain.proceed()
+                if (!main.post {
+                        consumer.accept(drawable)
+                        log(Log.DEBUG, TAG, "Delivered LibrePods Settings icon to loadIcon callback")
+                    }) return@intercept chain.proceed()
+                null
+            }
+        }
+        if (!imageViewHooked && !consumerHooked) log(Log.WARN, TAG, "No supported Bluetooth icon handler in $className")
+    }
+
+    private fun installSettingsIconHook(
+        owner: Class<*>, name: String, vararg params: Class<*>, install: (Method) -> Unit,
+    ): Boolean = try {
+        val method = owner.getDeclaredMethod(name, *params)
+        if (method.returnType != Void.TYPE) false else {
+            install(method)
+            log(Log.INFO, TAG, "Hooked Settings Bluetooth icon handler $name(${params.joinToString { it.simpleName }})")
+            true
+        }
+    } catch (_: NoSuchMethodException) {
+        false
+    } catch (e: Exception) {
+        log(Log.WARN, TAG, "Settings icon hook $name unavailable: ${e.message}")
+        false
+    }
+
+    private fun loadLibrePodsIcon(context: Context, iconUri: String?): Drawable? {
+        val uri = iconUri?.toUri() ?: return null
+        val packageName = MiLinkAirPodsBridgeContract.LIBREPODS_PACKAGE
+        val path = uri.pathSegments
+        if (uri.scheme != "android.resource" || uri.authority != packageName || uri.query != null ||
+            uri.fragment != null || path.size != 2 || path[0] != "drawable" ||
+            !path[1].matches(Regex("[a-z0-9_]+"))) return null
+        return runCatching {
+            val resourcesContext = context.createPackageContext(packageName, 0)
+            val id = resourcesContext.resources.getIdentifier(path[1], "drawable", packageName)
+            if (id == 0) null else resourcesContext.getDrawable(id)
+        }.getOrNull()
     }
 
     // One immutable snapshot prevents mixing addresses and battery values across broadcasts.
@@ -685,41 +687,71 @@ class KotlinModule: XposedModule() {
     private var xiaomiBattery: XiaomiExactBattery? = null
     private var xiaomiReceiverRegistered = false
 
+    @Synchronized
     private fun registerXiaomiBluetoothStateReceiver(context: Context) {
         if (xiaomiReceiverRegistered) return
+        val appContext = context.applicationContext ?: context
+        val contract = MiLinkAirPodsBridgeContract
+        val action = "${contract.LIBREPODS_PACKAGE}.AIRPODS_STATE_UPDATE"
+        val authority = "com.android.bluetooth.ble.app.headsetdata.provider"
+        val batteryUri = Uri.parse("content://$authority/airpodsstate")
         try {
             val receiver = object : BroadcastReceiver() {
+                private var lastNotifiedAnc: Pair<String, String>? = null
+
                 override fun onReceive(c: Context?, intent: Intent?) {
-                    if (intent?.action != "me.kavishdevar.librepods.AIRPODS_STATE_UPDATE") return
+                    if (intent?.action != action) return
+                    val authenticate = Build.VERSION.SDK_INT >= 34
+                    if (authenticate && sentFromPackage != contract.LIBREPODS_PACKAGE) return
                     val mac = intent.getStringExtra("mac")?.takeIf { it.isNotBlank() } ?: return
-                    xiaomiBattery = XiaomiExactBattery(
+                    val snapshot = XiaomiExactBattery(
                         address = mac,
                         connected = intent.getBooleanExtra("connected", false),
                         left = intent.getIntExtra("leftBattery", -1),
                         right = intent.getIntExtra("rightBattery", -1),
                         case = intent.getIntExtra("boxBattery", -1),
+                        leftCharging = authenticate && intent.getBooleanExtra("isLeftCharging", false),
+                        rightCharging = authenticate && intent.getBooleanExtra("isRightCharging", false),
+                        caseCharging = authenticate && intent.getBooleanExtra("isBoxCharging", false),
+                        leftWearing = authenticate && intent.getBooleanExtra("isLeftWearing", false),
+                        rightWearing = authenticate && intent.getBooleanExtra("isRightWearing", false),
+                        wearRaw = if (authenticate) XiaomiExactBattery.validRawWear(intent.getStringExtra("wearRaw")) else null,
+                        reportedAnc = intent.getIntExtra("rawAnc", -1).takeIf {
+                            authenticate && intent.getBooleanExtra("ancReported", false) && it in 1..4
+                        },
                     )
-                    // Never write AirpodsModel: its type, wearType and state are owned by Xiaomi.
-                    try {
-                        c?.contentResolver?.notifyChange(
-                            Uri.parse("content://com.android.bluetooth.ble.app.headsetdata.provider/airpodsstate"),
-                            null,
-                            false
-                        )
-                    } catch (e: Exception) {
-                        log(Log.WARN, TAG, "Failed to notify battery observers: ${e.message}")
+                    if (authenticate && snapshot.connected && xiaomiBattery?.matches(mac) != true) {
+                        log(Log.INFO, TAG, "Received authenticated live Xiaomi display state")
+                    }
+                    xiaomiBattery = snapshot
+                    // Refresh authorized readers without changing OEM preferences.
+                    notifyXiaomiState(appContext, batteryUri)
+                    val key = mac.uppercase()
+                    if (!snapshot.connected || lastNotifiedAnc?.first != key) lastNotifiedAnc = null
+                    val anc = snapshot.airRepositoryAncValue()
+                    if (snapshot.connected && anc != null && lastNotifiedAnc != (key to anc)) {
+                        if (notifyXiaomiState(appContext, Uri.Builder().scheme("content").authority(authority)
+                                .appendPath("airpodsRepository").appendQueryParameter("air_anc", anc)
+                                .appendQueryParameter("address", mac).build())) {
+                            lastNotifiedAnc = key to anc
+                        }
                     }
                 }
             }
-            context.registerReceiver(receiver,
-                IntentFilter("me.kavishdevar.librepods.AIRPODS_STATE_UPDATE"),
-                Context.RECEIVER_EXPORTED)
+            appContext.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_EXPORTED)
             xiaomiReceiverRegistered = true
-            log(Log.INFO, TAG, "Registered battery-only overlay receiver")
-        } catch (e: Throwable) {
-            log(Log.WARN, TAG, "Failed to register battery receiver: ${e.message}")
+            log(Log.INFO, TAG, "Registered Xiaomi display state receiver")
+            if (Build.VERSION.SDK_INT >= 34) {
+                contract.send(appContext, contract.LIBREPODS_PACKAGE, Intent(contract.ACTION_REQUEST_STATE))
+            }
+        } catch (e: Exception) {
+            log(Log.WARN, TAG, "Xiaomi display state receiver setup: ${e.message}")
         }
     }
+
+    private fun notifyXiaomiState(context: Context, uri: Uri): Boolean = runCatching {
+        context.contentResolver.notifyChange(uri, null, false)
+    }.onFailure { log(Log.WARN, TAG, "Xiaomi state observer notification failed: ${it.message}") }.isSuccess
 
     private fun hookXiaomiBluetoothProvider(param: PackageLoadedParam) {
         try {
@@ -745,52 +777,125 @@ class KotlinModule: XposedModule() {
                 hook(method).intercept { chain ->
                     // Preserve native permission checks, device selection and every metadata field.
                     val original = chain.proceed()
+                    if (original !is Bundle) return@intercept original
                     val offset = if (chain.args.size == 4) 1 else 0
-                    if (chain.args[offset] != "getAirpodsState" || original !is Bundle) {
-                        return@intercept original
-                    }
                     val battery = xiaomiBattery ?: return@intercept original
-                    val requestedAddress = chain.args[offset + 1] as? String
-                    val returnedAddress = original.getString("device")
-                    if (!battery.matches(requestedAddress ?: returnedAddress) ||
-                        (!returnedAddress.isNullOrBlank() && !battery.matches(returnedAddress))) {
-                        return@intercept original
-                    }
-                    Bundle(original).apply {
-                        battery.fields().forEach { (key, value) ->
-                            if (containsKey(key)) putString(key, value)
+                    val arg = chain.args[offset + 1] as? String
+                    when (chain.args[offset]) {
+                        "getAirpodsState" -> {
+                            val returnedAddress = original.getString("device")
+                            if (!battery.matches(arg ?: returnedAddress) ||
+                                (!returnedAddress.isNullOrBlank() && !battery.matches(returnedAddress))) {
+                                return@intercept original
+                            }
+                            Bundle(original).apply {
+                                battery.fields().forEach { (key, value) ->
+                                    if (containsKey(key)) putString(key, value)
+                                }
+                            }
                         }
+                        "airpodsRepository" -> {
+                            if (Build.VERSION.SDK_INT < 34 || arg != "get_state" || !original.containsKey("extra_value")) {
+                                return@intercept original
+                            }
+                            val extras = chain.args.getOrNull(offset + 2) as? Bundle ?: return@intercept original
+                            val device = original.getParcelable(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                            if (!battery.matches(device?.address)) return@intercept original
+                            // Wear reads also feed OEM control checks; only project ANC for display.
+                            if (extras.getString("extra_key") != "air_anc" || original.getString("extra_key") != "air_anc") {
+                                return@intercept original
+                            }
+                            val value = battery.airRepositoryAncValue() ?: return@intercept original
+                            Bundle(original).apply { putString("extra_value", value) }
+                        }
+                        else -> original
                     }
                 }
             }
-            log(Log.INFO, TAG, "Installed battery-only provider overlay (native metadata preserved)")
+            log(Log.INFO, TAG, "Installed Xiaomi provider read overlays (native authorization and metadata preserved)")
         } catch (e: Throwable) {
             log(Log.WARN, TAG, "Failed to hook Xiaomi battery provider: ${e.message}")
         }
 
         try {
-            val owner = listOf("y0.j", "y0.C1714j").firstNotNullOfOrNull { name ->
-                runCatching { Class.forName(name, false, param.defaultClassLoader) }.getOrNull()
-            } ?: return
-            val method = owner.declaredMethods.firstOrNull {
-                it.name == "h" && it.returnType == Array<String>::class.java &&
-                    it.parameterTypes.contentEquals(arrayOf(String::class.java, Context::class.java))
-            } ?: return
+            val (method, knownOs4Schema) = resolveXiaomiBatteryGetter(param) ?: return
+            val offlineFindDepth = ThreadLocal<Int>()
+            if (knownOs4Schema) {
+                // This getter is shared with offline-find. Leave that use entirely native.
+                val offlineFind = method.declaringClass.getDeclaredMethod(
+                    "getAirpodsStatus", Context::class.java, Bundle::class.java,
+                )
+                hook(offlineFind).intercept { chain ->
+                    val depth = offlineFindDepth.get() ?: 0
+                    offlineFindDepth.set(depth + 1)
+                    try {
+                        chain.proceed()
+                    } finally {
+                        if (depth == 0) offlineFindDepth.remove() else offlineFindDepth.set(depth)
+                    }
+                }
+            }
             hook(method).intercept { chain ->
+                if ((offlineFindDepth.get() ?: 0) != 0) return@intercept chain.proceed()
                 val original = chain.proceed()
-                val battery = xiaomiBattery
-                if (battery == null || !battery.matches(chain.args[0] as? String) || original !is Array<*>) {
+                val context = chain.args.getOrNull(1) as? Context
+                context?.let { registerXiaomiBluetoothStateReceiver(it) }
+                val mac = chain.args.firstOrNull() as? String ?: return@intercept original
+                val battery = xiaomiBattery?.takeIf { it.matches(mac) } ?: return@intercept original
+                if (original is Array<*>) {
+                    @Suppress("UNCHECKED_CAST")
+                    return@intercept battery.overlay(original as Array<String?>)
+                }
+                if (original != null || !knownOs4Schema || Build.VERSION.SDK_INT < 34 || context == null) {
                     return@intercept original
                 }
-                @Suppress("UNCHECKED_CAST")
-                battery.overlay(original as Array<String?>)
+                battery.synthesizeOs4State(readXiaomiProductTypeForMissingState(context, mac))
             }
-            log(Log.INFO, TAG, "Installed battery-only y0.j#h overlay (model and flags preserved)")
+            log(Log.INFO, TAG, "Installed Xiaomi battery getter ${method.declaringClass.name}#${method.name} (OS4=$knownOs4Schema)")
         } catch (e: Throwable) {
             log(Log.WARN, TAG, "Failed to hook Xiaomi battery array: ${e.message}")
         }
     }
 
+    private fun resolveXiaomiBatteryGetter(param: PackageLoadedParam): Pair<Method, Boolean>? {
+        val loader = param.defaultClassLoader
+        fun find(owner: String, name: String): Method? = runCatching {
+            Class.forName(owner, false, loader).getDeclaredMethod(name, String::class.java, Context::class.java)
+                .takeIf { it.returnType == Array<String>::class.java }
+        }.getOrNull()
+        find("com.android.bluetooth.ble.app.offlinefind.OfflineFindProvider", "getAirPodsState")?.let {
+            return it to true
+        }
+        for (owner in listOf("y0.j", "y0.C1714j")) find(owner, "h")?.let { return it to false }
+        if (!loadModuleNativeLibrary(DEXKIT_SO)) return null
+        return DexKitBridge.create(loader, true).use { bridge ->
+            val matches = bridge.findMethod {
+                matcher {
+                    returnType("java.lang.String[]")
+                    paramTypes("java.lang.String", "android.content.Context")
+                    usingStrings("AirpodsModel", "getAirPodsState: state = ")
+                }
+            }
+            log(Log.INFO, TAG, "Xiaomi battery getter anchor candidates=${matches.size}")
+            matches.singleOrNull()?.getMethodInstance(loader)?.let { it to true }
+        }
+    }
+
+    private fun readXiaomiProductTypeForMissingState(context: Context, mac: String): String? {
+        if (context.packageName != XIAOMI_BLUETOOTH_PACKAGE) return null
+        fun read(source: Context) = runCatching {
+            source.getSharedPreferences("AirpodsModel", Context.MODE_PRIVATE)
+        }.getOrNull()
+        return runCatching {
+            val normal = read(context)
+            // A missing record is distinct from a present but malformed/unknown schema.
+            if (!normal?.getString("$mac-state", null).isNullOrEmpty()) return null
+            normal?.getString("$mac-type", null)?.takeIf { it.isNotBlank() }?.let { return it }
+            val protected = read(context.createDeviceProtectedStorageContext()) ?: return null
+            if (!protected.getString("$mac-state", null).isNullOrEmpty()) return null
+            protected.getString("$mac-type", null)?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
 }
 
 

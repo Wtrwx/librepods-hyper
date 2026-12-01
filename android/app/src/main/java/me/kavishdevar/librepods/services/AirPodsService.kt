@@ -188,6 +188,15 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private val routingScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var destroyed = false
     @Volatile private var aacpSessionId = 0L
+    @Volatile private var sessionReportedBattery = false
+    @Volatile private var sessionReportedAnc: Int? = null
+    @Volatile private var sessionReportedWearRaw: String? = null
+
+    private fun clearBridgeReports() {
+        sessionReportedBattery = false
+        sessionReportedAnc = null
+        sessionReportedWearRaw = null
+    }
     private var pendingAudioResumeReceiver: BroadcastReceiver? = null
     private val heartRateMonitor by lazy {
         AirPodsHeartRateMonitor(aacpManager, routingScope, ::canMeasureHeartRate)
@@ -1068,6 +1077,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             @SuppressLint("MissingPermission")
             override fun onBatteryInfoReceived(batteryInfo: ByteArray) {
                 batteryNotification.setBattery(batteryInfo)
+                if (batteryInfo.size == 22 && activeBridgeSocket() != null) sessionReportedBattery = true
                 sendBroadcast(Intent(AirPodsNotifications.BATTERY_DATA).apply {
                     putParcelableArrayListExtra("data", ArrayList(batteryNotification.getBattery()))
                     setPackage(packageName)
@@ -1136,9 +1146,11 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             override fun onControlCommandReceived(controlCommand: ByteArray) {
                 val command = AACPManager.ControlCommand.fromByteArray(controlCommand)
                 if (command.identifier == AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value) {
-                    ancNotification.setStatus(byteArrayOf(command.value.takeIf { it.isNotEmpty() }
-                        ?.get(0) ?: 0x00.toByte()))
-                    sendANCBroadcast()
+                    val reported = command.value.firstOrNull()?.toInt()?.takeIf { it in 1..4 }
+                    val confirmed = reported != null && activeBridgeSocket() != null
+                    if (confirmed) sessionReportedAnc = reported
+                    ancNotification.setStatus(byteArrayOf(command.value.firstOrNull() ?: 0x00.toByte()))
+                    sendANCBroadcast(ancReport = confirmed)
                     updateNoiseControlWidget()
                 }
             }
@@ -1391,36 +1403,24 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         "TiPi device: ${device.mac}, connectionStatus: ${device.connectionStatus}, stateFlags: ${device.stateFlags}"
                     )
                 }
+                if (socket == null || !isCurrentAacpSocket(socket) || session != aacpSessionId) return
+                val previousDevices = aacpManager.oldConnectedDevices
                 val peersToAnnounce = connectedDevices.filter { newDevice ->
-                    val oldDevice =
-                        aacpManager.oldConnectedDevices.find { oldDevice ->
-                            oldDevice.mac.equals(newDevice.mac, ignoreCase = true)
-                        }
-                    val notLocal = !newDevice.mac.equals(localMac, ignoreCase = true)
-                    // Wait for Connected (2) before sending peer relay envelopes.
-                    // Connecting (1) does not establish that the peer channel is ready.
-                    newDevice.isConnected && notLocal &&
-                        oldDevice?.connectionStatus != newDevice.connectionStatus
+                    val previous = previousDevices.find { it.mac.equals(newDevice.mac, ignoreCase = true) }
+                    // A peer in Connecting (1) does not have a ready relay channel.
+                    newDevice.isConnected && !newDevice.mac.equals(localMac, ignoreCase = true) &&
+                        previous?.connectionStatus != newDevice.connectionStatus
                 }
-
                 if (peersToAnnounce.isNotEmpty()) updateTipiScore(force = true)
-
-                for (device in peersToAnnounce) {
-                    Log.d(
-                        "AirPodsParser",
-                        "New connected device: ${device.mac}, info1: ${device.info1}, info2: ${device.info2})"
-                    )
-                    Log.d(
-                        TAG,
-                        "Sending new Tipi packet for device ${device.mac}, and sending media info to the device"
-                    )
+                for (peer in peersToAnnounce) {
+                    if (!isCurrentAacpSocket(socket)) return
+                    Log.d("AirPodsParser", "New connected device: ${peer.mac}, info1: ${peer.info1}, info2: ${peer.info2}")
+                    Log.d(TAG, "Sending new Tipi packet for device ${peer.mac}, and sending media info to the device")
                     aacpManager.sendMediaInformationNewDevice(
-                        selfMacAddress = localMac, targetMacAddress = device.mac,
+                        selfMacAddress = localMac, targetMacAddress = peer.mac,
                         streamingState = canUseLocalAudioRoute() && MediaController.getMusicActive()
                     )
-                    aacpManager.sendAddTiPiDevice(
-                        selfMacAddress = localMac, targetMacAddress = device.mac
-                    )
+                    aacpManager.sendAddTiPiDevice(selfMacAddress = localMac, targetMacAddress = peer.mac)
                 }
             }
 
@@ -1501,6 +1501,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         )
         var justEnabledA2dp = false
         earDetectionNotification.setStatus(earDetection)
+        val wear = earDetectionNotification.status.take(2).map { it.toInt() and 0xff }
+        if (activeBridgeSocket() != null && wear.size == 2 && wear.all { it in 0..2 }) {
+            sessionReportedWearRaw = "%02x%02x".format(wear[0], wear[1])
+        }
         sendXiaomiStateBroadcast(connected = true)
         if (!canUseLocalAudioRoute()) {
             Log.d("SmartRouting", "PASSIVE ear detection; preserving remote audio route")
@@ -2095,13 +2099,13 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         notificationManager.notify(3, notification)
     }
 
-    fun sendANCBroadcast() {
+    fun sendANCBroadcast(ancReport: Boolean = false) {
         sendBroadcast(Intent(AirPodsNotifications.ANC_DATA).apply {
             putExtra("data", ancNotification.status)
             setPackage(packageName)
         })
         sendXiaomiStateBroadcast(connected = true)
-        publishMiLinkState(ancReport = true)
+        publishMiLinkState(ancReport = ancReport)
     }
 
     fun sendBatteryBroadcast() {
@@ -2114,20 +2118,30 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     @Volatile private var miLinkReceiverRegistered = false
+    @Volatile private var miLinkSystemAppVerified = false
+    @Volatile private var xiaomiBluetoothSystemAppVerified = false
     private val miLinkReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (Build.VERSION.SDK_INT < 34 || destroyed) return
             val contract = MiLinkAirPodsBridgeContract
-            if (sentFromPackage != contract.MI_LINK_PACKAGE) return
+            val sender = sentFromPackage
             when (intent?.action) {
-                contract.ACTION_REQUEST_STATE -> publishMiLinkState()
+                contract.ACTION_REQUEST_STATE -> when (sender) {
+                    contract.MI_LINK_PACKAGE -> if (miLinkSystemAppVerified) publishMiLinkState() else Unit
+                    contract.XIAOMI_BLUETOOTH_PACKAGE -> if (xiaomiBluetoothSystemAppVerified) {
+                        sendXiaomiStateBroadcast(connected = activeBridgeSocket() != null)
+                    } else Unit
+                }
                 contract.ACTION_SET_ANC -> {
-                    val socket = BluetoothConnectionManager.aacpSocket ?: return
-                    if (!isCurrentAacpSocket(socket) || !supportsMiLinkAnc()) return
+                    // BText can request state, never send control commands.
+                    if (sender != contract.MI_LINK_PACKAGE || !miLinkSystemAppVerified ||
+                        checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return
+                    val socket = activeBridgeSocket() ?: return
+                    if (!supportsMiLinkAnc()) return
                     val address = intent.getStringExtra(contract.ADDRESS)
                     val mode = intent.getIntExtra(contract.ANC_MODE, -1)
                     if (!socket.remoteDevice.address.equals(address, ignoreCase = true) ||
-                        !MiLinkAncModeMapper.isSelectableLibrePodsMode(mode)) return
+                        !MiLinkAncModeMapper.isSelectableLibrePodsMode(mode) || !isCurrentAacpSocket(socket)) return
                     val command = aacpManager.createControlCommandPacket(
                         AACPManager.Companion.ControlCommandIdentifiers.LISTENING_MODE.value,
                         byteArrayOf(mode.toByte()),
@@ -2139,45 +2153,68 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     private fun registerMiLinkReceiver() {
-        if (Build.VERSION.SDK_INT < 34) return
+        if (Build.VERSION.SDK_INT < 34 || miLinkReceiverRegistered) return
         val contract = MiLinkAirPodsBridgeContract
-        val app = runCatching { packageManager.getApplicationInfo(contract.MI_LINK_PACKAGE, 0) }.getOrNull() ?: return
-        if (app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0) return
+        fun isSystemApp(packageName: String): Boolean = runCatching {
+            val app = packageManager.getApplicationInfo(packageName, 0)
+            app.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        }.getOrDefault(false)
+        miLinkSystemAppVerified = isSystemApp(contract.MI_LINK_PACKAGE)
+        xiaomiBluetoothSystemAppVerified = isSystemApp(contract.XIAOMI_BLUETOOTH_PACKAGE)
+        if (!miLinkSystemAppVerified && !xiaomiBluetoothSystemAppVerified) return
         try {
             registerReceiver(miLinkReceiver, IntentFilter().apply {
                 addAction(contract.ACTION_REQUEST_STATE)
-                addAction(contract.ACTION_SET_ANC)
+                if (miLinkSystemAppVerified) addAction(contract.ACTION_SET_ANC)
             }, RECEIVER_EXPORTED)
             miLinkReceiverRegistered = true
         } catch (e: Exception) {
-            Log.w(TAG, "MiLink receiver unavailable", e)
+            Log.w(TAG, "MiLink/Xiaomi state receiver unavailable", e)
         }
     }
+
+    private fun activeBridgeSocket(): BluetoothSocket? =
+        BluetoothConnectionManager.aacpSocket?.takeIf(::isCurrentAacpSocket)
 
     private fun supportsMiLinkAnc(): Boolean {
         val capabilities = airpodsInstance?.model?.capabilities ?: return false
         return Capability.LISTENING_MODE in capabilities && Capability.ADAPTIVE_AUDIO in capabilities
     }
 
-    private fun publishMiLinkState(ancReport: Boolean = false) {
-        if (Build.VERSION.SDK_INT < 34 || !miLinkReceiverRegistered) return
-        val socket = BluetoothConnectionManager.aacpSocket
-        val address = socket?.remoteDevice?.address ?: macAddress
-        if (address.isBlank()) return
-        val connected = socket != null && isCurrentAacpSocket(socket) && supportsMiLinkAnc()
+    private fun bridgeBatteries(connected: Boolean): IntArray {
+        val values = intArrayOf(-1, -1, -1, 0, 0, 0)
+        if (!connected || !sessionReportedBattery) return values
         val batteries = batteryNotification.getBattery()
-        val levels = listOf(BatteryComponent.CASE, BatteryComponent.LEFT, BatteryComponent.RIGHT).map { component ->
-            batteries.firstOrNull { it.component == component && it.status != BatteryStatus.DISCONNECTED }
-                ?.level?.takeIf { it in 0..100 } ?: -1
-        }.toIntArray()
+        listOf(BatteryComponent.CASE, BatteryComponent.LEFT, BatteryComponent.RIGHT).forEachIndexed { i, component ->
+            val battery = batteries.firstOrNull {
+                it.component == component && it.status != BatteryStatus.DISCONNECTED && it.level in 0..100
+            } ?: return@forEachIndexed
+            values[i] = battery.level
+            if (battery.status == BatteryStatus.CHARGING || battery.status == BatteryStatus.OPTIMIZED_CHARGING) {
+                values[3 + i] = 1
+            }
+        }
+        return values
+    }
+
+    private fun publishMiLinkState(ancReport: Boolean = false, disconnectedAddress: String? = null) {
+        if (Build.VERSION.SDK_INT < 34 || !miLinkReceiverRegistered || !miLinkSystemAppVerified) return
+        val socket = if (disconnectedAddress == null) activeBridgeSocket() else null
+        val address = socket?.remoteDevice?.address ?: disconnectedAddress ?: device?.address ?: macAddress
+        if (address.isBlank()) return
+        val connected = socket != null
+        val ancSupported = connected && supportsMiLinkAnc()
+        val reported = if (ancSupported) sessionReportedAnc else null
+        val batteries = bridgeBatteries(connected)
         val contract = MiLinkAirPodsBridgeContract
         runCatching {
             contract.send(this, contract.MI_LINK_PACKAGE, Intent(contract.ACTION_STATE_CHANGED).apply {
                 putExtra(contract.ADDRESS, address)
                 putExtra(contract.CONNECTED, connected)
-                putExtra(contract.ANC_MODE, ancNotification.status)
-                putExtra(contract.ANC_REPORT, ancReport)
-                putExtra(contract.BATTERIES, levels)
+                putExtra(contract.ANC_SUPPORTED, ancSupported)
+                putExtra(contract.ANC_MODE, reported ?: -1)
+                putExtra(contract.ANC_REPORT, ancReport && reported != null)
+                putExtra(contract.BATTERIES, batteries)
             })
         }.onFailure { Log.w(TAG, "MiLink state update failed", it) }
     }
@@ -2329,42 +2366,38 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         sendXiaomiStateBroadcast(connected = true)
     }
 
-    fun sendXiaomiStateBroadcast(connected: Boolean = true) {
-        val currentDevice = device ?: return
-        val mac = currentDevice.address ?: return
-        val devName = currentDevice.name ?: config.deviceName ?: "AirPods"
-
-        val batteryList = batteryNotification.getBattery()
-        val left = batteryList.find { it.component == BatteryComponent.LEFT }
-        val right = batteryList.find { it.component == BatteryComponent.RIGHT }
-        val caseBattery = batteryList.find { it.component == BatteryComponent.CASE }
-
-        val leftLevel = left?.level?.takeIf { it in 0..100 } ?: -1
-        val rightLevel = right?.level?.takeIf { it in 0..100 } ?: -1
-        val caseLevel = caseBattery?.level?.takeIf { it in 0..100 } ?: -1
-
-        val isLeftCharging = left?.status == BatteryStatus.CHARGING
-        val isRightCharging = right?.status == BatteryStatus.CHARGING
-        val isCaseCharging = caseBattery?.status == BatteryStatus.CHARGING
-
-        val earStatus = earDetectionNotification.status
-        val isLeftWearing = earStatus.isNotEmpty() && earStatus[0] == 0x00.toByte()
-        val isRightWearing = earStatus.size > 1 && earStatus[1] == 0x00.toByte()
-
-        val rawAnc = ancNotification.status
+    @SuppressLint("MissingPermission")
+    fun sendXiaomiStateBroadcast(connected: Boolean = true, disconnectedAddress: String? = null) {
+        val socket = if (connected) activeBridgeSocket() else null
+        val currentDevice = socket?.remoteDevice ?: device
+        val mac = disconnectedAddress ?: currentDevice?.address ?: macAddress
+        if (mac.isBlank()) return
+        val devName = currentDevice?.name ?: config.deviceName ?: "AirPods"
+        val active = socket != null
+        val battery = bridgeBatteries(active)
+        val caseLevel = battery[0]
+        val leftLevel = battery[1]
+        val rightLevel = battery[2]
+        val isCaseCharging = battery[3] == 1
+        val isLeftCharging = battery[4] == 1
+        val isRightCharging = battery[5] == 1
+        val wearRaw = if (active) sessionReportedWearRaw else null
+        val isLeftWearing = wearRaw?.startsWith("00") == true
+        val isRightWearing = wearRaw?.endsWith("00") == true
+        val reportedAnc = if (active) sessionReportedAnc else null
+        val rawAnc = reportedAnc ?: -1
         val xiaomiAncMode = when (rawAnc) {
             1 -> 0
-            2 -> 1
+            2, 4 -> 1
             3 -> 2
-            4 -> 1
-            else -> 0
+            else -> -1
         }
 
         try {
             sharedPreferences.edit {
                 putString("xiaomi_mac", mac)
                 putString("xiaomi_name", devName)
-                putBoolean("xiaomi_connected", connected)
+                putBoolean("xiaomi_connected", active)
                 putInt("xiaomi_left_battery", leftLevel)
                 putInt("xiaomi_right_battery", rightLevel)
                 putInt("xiaomi_case_battery", caseLevel)
@@ -2377,14 +2410,15 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 putInt("xiaomi_raw_anc", rawAnc)
                 putLong("xiaomi_timestamp", System.currentTimeMillis())
             }
-        } catch (e: Throwable) {
-            Log.w(TAG, "Failed to save xiaomi SP: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to save Xiaomi display snapshot: ${e.message}")
         }
 
-        val intent = Intent("me.kavishdevar.librepods.AIRPODS_STATE_UPDATE").apply {
+        val contract = MiLinkAirPodsBridgeContract
+        val intent = Intent("${contract.LIBREPODS_PACKAGE}.AIRPODS_STATE_UPDATE").apply {
             putExtra("mac", mac)
             putExtra("name", devName)
-            putExtra("connected", connected)
+            putExtra("connected", active)
             putExtra("leftBattery", leftLevel)
             putExtra("rightBattery", rightLevel)
             putExtra("boxBattery", caseLevel)
@@ -2393,20 +2427,18 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             putExtra("isBoxCharging", isCaseCharging)
             putExtra("isLeftWearing", isLeftWearing)
             putExtra("isRightWearing", isRightWearing)
+            putExtra("wearRaw", wearRaw)
             putExtra("ancMode", xiaomiAncMode)
             putExtra("rawAnc", rawAnc)
+            putExtra("ancReported", reportedAnc != null)
         }
-        sendBroadcast(intent)
-
-        try {
-            contentResolver.call(
-                Uri.parse("content://com.android.bluetooth.ble.app.headsetdata.provider"),
-                "updateAirpodsState",
-                mac,
-                null
-            )
-        } catch (_: Throwable) {
-        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                if (xiaomiBluetoothSystemAppVerified) contract.send(this, contract.XIAOMI_BLUETOOTH_PACKAGE, intent)
+            } else {
+                sendBroadcast(intent.setPackage(contract.XIAOMI_BLUETOOTH_PACKAGE))
+            }
+        }.onFailure { Log.w(TAG, "Xiaomi display state update failed", it) }
     }
 
     fun updateNoiseControlWidget() {
@@ -3258,14 +3290,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     private fun initializeSmartRoutingSession(socket: BluetoothSocket) {
-        if (!isCurrentAacpSocket(socket) ||
-            !XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false)) return
+        if (!isCurrentAacpSocket(socket) || !XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false)) return
         val enabled = sharedPreferences.getBoolean("automatic_connection_ctrl_cmd", true)
-        // iOS initializes Smart Route mode when a TiPi-capable connection opens.
-        // Apply the saved setting here too, rather than only when its UI switch changes.
         val sent = aacpManager.sendControlCommand(
             AACPManager.Companion.ControlCommandIdentifiers.AUTOMATIC_CONNECTION_CONFIG.value,
-            if (enabled) 1 else 2
+            if (enabled) 1 else 2,
+            expectedSocket = socket
         )
         Log.d("SmartRouting", "Automatic connection preference sent=$sent enabled=$enabled session=$aacpSessionId")
 
@@ -3280,9 +3310,12 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     private fun finishAacpSession(socket: BluetoothSocket, reason: String) {
         runCatching { socket.close() }
         if (BluetoothConnectionManager.aacpSocket !== socket) return
+        val disconnectedAddress = socket.remoteDevice.address
         BluetoothConnectionManager.aacpSocket = null
+        clearBridgeReports()
         routingScope.launch { heartRateMonitor.stop(socket) }
-        publishMiLinkState()
+        publishMiLinkState(disconnectedAddress = disconnectedAddress)
+        sendXiaomiStateBroadcast(connected = false, disconnectedAddress = disconnectedAddress)
         val att = BluetoothConnectionManager.attSocket
         BluetoothConnectionManager.attSocket = null
         runCatching { att?.close() }
@@ -3332,6 +3365,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     try {
                         socket.connect()
                         this@AirPodsService.device = device
+                        clearBridgeReports()
                         BluetoothConnectionManager.aacpSocket = socket
                         aacpSessionId++
                         lastAacpControlRefreshAt = 0L
@@ -3441,7 +3475,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 aacpManager.sendNotificationRequest()
                 Log.d(TAG, "Requesting proximity keys")
                 aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
-                CoroutineScope(Dispatchers.IO).launch {
+                routingScope.launch(Dispatchers.IO) {
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
                     aacpManager.sendPacket(aacpManager.createHandshakePacket())
@@ -3457,6 +3491,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                     delay(200)
                     if (!isCurrentAacpSocket(socket)) return@launch
                     aacpManager.sendRequestProximityKeys((AACPManager.Companion.ProximityKeyType.IRK.value + AACPManager.Companion.ProximityKeyType.ENC_KEY.value).toByte())
+                    // A successful socket write before the compatibility retries does not mean AirPods accepted it.
                     initializeSmartRoutingSession(socket)
                     if (!handleIncomingCallOnceConnected) startHeadTracking() else handleIncomingCall()
                     Handler(Looper.getMainLooper()).postDelayed({
@@ -3475,7 +3510,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                             })
 
                     setupStemActions()
+                }
 
+                // TiPi notifications can precede completion of the timed setup.
+                routingScope.launch(Dispatchers.IO) {
                     while (isCurrentAacpSocket(socket)) {
                         try {
                             val buffer = ByteArray(1024)
@@ -3569,22 +3607,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     }
 
     fun disconnectAirPods() {
-        if (BluetoothConnectionManager.aacpSocket == null) return
-        try {
-            BluetoothConnectionManager.aacpSocket?.close()
-        } catch(e: Exception) {
-            Log.e(TAG, "error closing aacp socket ${e.message}")
-        }
-//        isConnectedLocally = false
-        aacpManager.disconnected()
-
-        BluetoothConnectionManager.aacpSocket = null
-        BluetoothConnectionManager.attSocket = null
-
+        val socket = BluetoothConnectionManager.aacpSocket ?: return
+        val disconnectedDevice = socket.remoteDevice
+        finishAacpSession(socket, "manual disconnect")
         updateNotificationContent(false)
-        sendBroadcast(Intent(AirPodsNotifications.AIRPODS_DISCONNECTED).apply {
-            setPackage(packageName)
-        })
 
         val bluetoothAdapter = getSystemService(BluetoothManager::class.java).adapter
         if (checkSelfPermission("android.permission.BLUETOOTH_PRIVILEGED") == PackageManager.PERMISSION_GRANTED){
@@ -3603,7 +3629,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
             }, BluetoothProfile.A2DP)
             if (Build.VERSION.SDK_INT >= 37) {
                 try {
-                    device?.disconnect()
+                    disconnectedDevice.disconnect()
                 } catch (e: Exception) {
                     Log.w(TAG, "device.disconnect() failed, $e")
                 }
@@ -3828,9 +3854,15 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
     @SuppressLint("MissingPermission")
     override fun onDestroy() {
         heartRateMonitor.stop()
-        sendXiaomiStateBroadcast(connected = false)
         destroyed = true
-        BluetoothConnectionManager.aacpSocket?.let { finishAacpSession(it, "service destroyed") }
+        clearBridgeReports()
+        val socket = BluetoothConnectionManager.aacpSocket
+        if (socket != null) {
+            finishAacpSession(socket, "service destroyed")
+        } else {
+            publishMiLinkState()
+            sendXiaomiStateBroadcast(connected = false)
+        }
         routingState.reset()
         routingScope.cancel()
         cancelRoutingNegotiation()

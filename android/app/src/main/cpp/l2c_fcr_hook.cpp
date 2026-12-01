@@ -19,6 +19,7 @@
 #include <android/log.h>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
@@ -43,6 +44,15 @@ static uint8_t (*original_l2c_fcr_chk_chan_modes)(void *) = nullptr;
 
 static tBTA_STATUS (*original_BTA_DmSetLocalDiRecord)(tSDP_DI_RECORD *, uint32_t *) = nullptr;
 static tBTA_STATUS (*original_QTI_DmSetLocalDiRecord)(tSDP_DI_RECORD *, uint32_t *) = nullptr;
+
+// The newer BTA wrapper returns bool and keeps the record handle on its stack.
+// Its SDP registration function still returns a 16-bit status and an output handle.
+using SdpSetLocalDiRecord = uint16_t (*)(const tSDP_DI_RECORD *, uint32_t *);
+static SdpSetLocalDiRecord original_SDP_SetLocalDiRecord = nullptr;
+static SdpSetLocalDiRecord original_QTI_SDP_SetLocalDiRecord = nullptr;
+static constexpr uint16_t SDP_GENERIC_ERROR = 7;
+static constexpr char BTA_DI_RECORD_WITHOUT_HANDLE[] = "_Z22BTA_DmSetLocalDiRecordP15t_sdp_di_record";
+static constexpr char SDP_DI_RECORD_WITH_HANDLE[] = "_Z20SDP_SetLocalDiRecordPK15t_sdp_di_recordPj";
 
 // AOSP sdp_db.cc: values are copied synchronously from a big-endian byte stream.
 using SdpAddAttribute = bool (*)(uint32_t, uint16_t, uint8_t, uint32_t, uint8_t *);
@@ -82,12 +92,13 @@ static void advertiseTipiCapability(uint32_t handle, SdpAddAttribute add_attribu
     LOGI("TiPi SDP capability registered=%d handle=0x%x", added, handle);
 }
 
-static tBTA_STATUS setLocalDiRecord(tSDP_DI_RECORD *p_device_info, uint32_t *p_handle,
-                                  decltype(original_BTA_DmSetLocalDiRecord) original,
-                                  SdpAddAttribute add_attribute) {
+template <typename Record, typename Status>
+static Status setLocalDiRecord(Record *p_device_info, uint32_t *p_handle,
+                               Status (*original)(Record *, uint32_t *),
+                               SdpAddAttribute add_attribute, Status failure) {
     if (!original) {
-        LOGE("fake_BTA_DmSetLocalDiRecord: original function unavailable");
-        return BTA_FAILURE;
+        LOGE("SDP Device ID registration: original function unavailable");
+        return failure;
     }
 
     const bool spoof_apple = enableSdpHook.load(std::memory_order_relaxed) && p_device_info;
@@ -101,21 +112,29 @@ static tBTA_STATUS setLocalDiRecord(tSDP_DI_RECORD *p_device_info, uint32_t *p_h
     }
 
     // Registration has side effects. In particular, logging must not invoke it again.
-    const tBTA_STATUS status = original(p_device_info, p_handle);
-    if (spoof_apple && device_info.primary_record && status == BTA_SUCCESS &&
+    const Status status = original(p_device_info, p_handle);
+    if (spoof_apple && device_info.primary_record && status == 0 &&
         p_handle && *p_handle) {
         advertiseTipiCapability(*p_handle, add_attribute);
     }
-    LOGI("fake_BTA_DmSetLocalDiRecord: spoof_apple=%d, status=%d", spoof_apple, status);
+    LOGI("SDP Device ID registration: spoof_apple=%d, status=%d", spoof_apple, status);
     return status;
 }
 
 tBTA_STATUS fake_BTA_DmSetLocalDiRecord(tSDP_DI_RECORD *record, uint32_t *handle) {
-    return setLocalDiRecord(record, handle, original_BTA_DmSetLocalDiRecord, sdpAddAttribute);
+    return setLocalDiRecord(record, handle, original_BTA_DmSetLocalDiRecord, sdpAddAttribute, BTA_FAILURE);
 }
 
 static tBTA_STATUS fake_QTI_DmSetLocalDiRecord(tSDP_DI_RECORD *record, uint32_t *handle) {
-    return setLocalDiRecord(record, handle, original_QTI_DmSetLocalDiRecord, qtiSdpAddAttribute);
+    return setLocalDiRecord(record, handle, original_QTI_DmSetLocalDiRecord, qtiSdpAddAttribute, BTA_FAILURE);
+}
+
+static uint16_t fake_SDP_SetLocalDiRecord(const tSDP_DI_RECORD *record, uint32_t *handle) {
+    return setLocalDiRecord(record, handle, original_SDP_SetLocalDiRecord, sdpAddAttribute, SDP_GENERIC_ERROR);
+}
+
+static uint16_t fake_QTI_SDP_SetLocalDiRecord(const tSDP_DI_RECORD *record, uint32_t *handle) {
+    return setLocalDiRecord(record, handle, original_QTI_SDP_SetLocalDiRecord, qtiSdpAddAttribute, SDP_GENERIC_ERROR);
 }
 
 static bool decompressXZ(const uint8_t *input, size_t input_size, std::vector<uint8_t> &output) {
@@ -234,11 +253,22 @@ static uintptr_t getModuleBase(const char *name) {
     return base;
 }
 
-static uint64_t
-findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *symbol_substring,
-                      bool prefix_only = false) {
+enum class SymbolMatch { Substring, Prefix, Exact };
 
-    LOGI("findSymbolOffsetDynsym called with %s", symbol_substring);
+static bool matchesSymbol(std::string_view name, std::string_view pattern, SymbolMatch match) {
+    switch (match) {
+        case SymbolMatch::Substring: return name.find(pattern) != std::string_view::npos;
+        case SymbolMatch::Prefix: return name.starts_with(pattern);
+        case SymbolMatch::Exact: return name == pattern;
+    }
+    return false;
+}
+
+static uint64_t
+findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *pattern,
+                       SymbolMatch match = SymbolMatch::Substring, std::string *matched_name = nullptr) {
+
+    LOGI("findSymbolOffsetDynsym called with %s", pattern);
 
     auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
     auto *shdr = reinterpret_cast<const Elf64_Shdr *>(
@@ -277,26 +307,25 @@ findSymbolOffsetDynsym(const std::vector<uint8_t> &elf, const char *symbol_subst
     for (size_t i = 0; i < count; ++i) {
         const char *name = strings + symbols[i].st_name;
 
-        const bool matches = prefix_only ? !strncmp(name, symbol_substring, strlen(symbol_substring))
-                                         : strstr(name, symbol_substring) != nullptr;
-        if (matches && symbols[i].st_shndx != SHN_UNDEF &&
-            ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC) {
+        if (symbols[i].st_shndx != SHN_UNDEF && ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC &&
+            matchesSymbol(name, pattern, match)) {
 
             LOGI("findSymbolOffsetDynsym: matched %s @ 0x%lx", name,
                  (unsigned long) symbols[i].st_value);
 
+            if (matched_name) *matched_name = name;
             return symbols[i].st_value;
         }
     }
 
-    LOGI("findSymbolOffsetDynsym: no match for %s", symbol_substring);
+    LOGI("findSymbolOffsetDynsym: no match for %s", pattern);
     return 0;
 }
 
-static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *symbol_substring,
-                                 bool prefix_only = false) {
+static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *pattern,
+                                 SymbolMatch match = SymbolMatch::Substring, std::string *matched_name = nullptr) {
 
-    LOGI("findSymbolOffset called with symbol_substring: %s", symbol_substring);
+    LOGI("findSymbolOffset called with pattern: %s", pattern);
 
     auto *eh = reinterpret_cast<const Elf64_Ehdr *>(elf.data());
     auto *shdr = reinterpret_cast<const Elf64_Shdr *>(
@@ -335,20 +364,41 @@ static uint64_t findSymbolOffset(const std::vector<uint8_t> &elf, const char *sy
     for (size_t i = 0; i < count; ++i) {
         const char *name = strings + symbols[i].st_name;
 
-        const bool matches = prefix_only ? !strncmp(name, symbol_substring, strlen(symbol_substring))
-                                         : strstr(name, symbol_substring) != nullptr;
-        if (matches && symbols[i].st_shndx != SHN_UNDEF &&
-            ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC) {
+        if (symbols[i].st_shndx != SHN_UNDEF && ELF64_ST_TYPE(symbols[i].st_info) == STT_FUNC &&
+            matchesSymbol(name, pattern, match)) {
 
             LOGI("findSymbolOffset: matched symbol %s at 0x%lx", name,
                  (unsigned long) symbols[i].st_value);
 
+            if (matched_name) *matched_name = name;
             return symbols[i].st_value;
         }
     }
 
-    LOGI("findSymbolOffset: no match found for %s", symbol_substring);
+    LOGI("findSymbolOffset: no match found for %s", pattern);
     return 0;
+}
+
+static bool isLegacyTwoArgBtaDiRecordSymbol(const char *name) {
+    // The Android 17 one-argument bool ABI cannot use the legacy status/handle hook.
+    return name && (!strcmp(name, "_Z22BTA_DmSetLocalDiRecordP15t_sdp_di_recordPj") ||
+                    !strcmp(name, "_Z22BTA_DmSetLocalDiRecordPK15t_sdp_di_recordPj") ||
+                    !strcmp(name, "_Z22BTA_DmSetLocalDiRecordP14tSDP_DI_RECORDPj") ||
+                    !strcmp(name, "_Z22BTA_DmSetLocalDiRecordPK14tSDP_DI_RECORDPj"));
+}
+
+template <typename RegisterDiRecord>
+static bool installDiRecordHook(const char *libname, const char *api, uintptr_t target,
+                                uintptr_t writer, RegisterDiRecord replacement,
+                                RegisterDiRecord &original, SdpAddAttribute &add_attribute) {
+    if (original) return true;
+    add_attribute = reinterpret_cast<SdpAddAttribute>(writer);
+    const int result = hook_func(reinterpret_cast<void *>(target),
+                                 reinterpret_cast<void *>(replacement),
+                                 reinterpret_cast<void **>(&original));
+    LOGI("%s hook result=%d tipi_writer=%d stack=%s", api, result,
+         add_attribute != nullptr, libname);
+    return result == 0 && original;
 }
 
 static bool hookLibrary(const char *libname) {
@@ -392,7 +442,9 @@ static bool hookLibrary(const char *libname) {
             file.data() + shdr[eh->e_shstrndx].sh_offset);
 
     uint64_t chk_offset = 0;
-    uint64_t sdp_offset = 0;
+    uint64_t bta_offset = 0;
+    std::string bta_symbol;
+    uint64_t sdp_registration_offset = 0;
     uint64_t add_attribute_offset = 0;
 
     for (int i = 0; i < eh->e_shnum; ++i) {
@@ -408,10 +460,13 @@ static bool hookLibrary(const char *libname) {
 
                 chk_offset = findSymbolOffset(decompressed, "l2c_fcr_chk_chan_modes");
 
-                sdp_offset = findSymbolOffset(decompressed, "BTA_DmSetLocalDiRecord");
+                bta_offset = findSymbolOffset(decompressed, "BTA_DmSetLocalDiRecord",
+                                              SymbolMatch::Substring, &bta_symbol);
+                sdp_registration_offset = findSymbolOffset(decompressed, SDP_DI_RECORD_WITH_HANDLE,
+                                                           SymbolMatch::Exact);
                 // The mangled name length excludes SDP_AddAttributeToRecord,
                 // whose first argument is a record pointer rather than a handle.
-                add_attribute_offset = findSymbolOffset(decompressed, "_Z16SDP_AddAttribute", true);
+                add_attribute_offset = findSymbolOffset(decompressed, "_Z16SDP_AddAttribute", SymbolMatch::Prefix);
             } else {
                 LOGE("debugdata decompress failed");
             }
@@ -425,12 +480,16 @@ static bool hookLibrary(const char *libname) {
         chk_offset = findSymbolOffsetDynsym(file, "l2c_fcr_chk_chan_modes");
     }
 
-    if (!sdp_offset) {
-        LOGI("fallback dynsym sdp");
-        sdp_offset = findSymbolOffsetDynsym(file, "BTA_DmSetLocalDiRecord");
+    if (!bta_offset) {
+        bta_offset = findSymbolOffsetDynsym(file, "BTA_DmSetLocalDiRecord",
+                                            SymbolMatch::Substring, &bta_symbol);
+    }
+    if (bta_symbol == BTA_DI_RECORD_WITHOUT_HANDLE && !sdp_registration_offset) {
+        sdp_registration_offset = findSymbolOffsetDynsym(file, SDP_DI_RECORD_WITH_HANDLE,
+                                                        SymbolMatch::Exact);
     }
     if (!add_attribute_offset) {
-        add_attribute_offset = findSymbolOffsetDynsym(file, "_Z16SDP_AddAttribute", true);
+        add_attribute_offset = findSymbolOffsetDynsym(file, "_Z16SDP_AddAttribute", SymbolMatch::Prefix);
     }
 
     uintptr_t base = getModuleBase(libname);
@@ -446,25 +505,29 @@ static bool hookLibrary(const char *libname) {
         LOGI("hooked chk");
     }
 
-    if (sdp_offset) {
-        // Resolve the writer and registration entry point from the same stack.
-        // JNI and QTI libraries can coexist and must retain separate originals.
-        const bool qti = !strcmp(libname, "libbluetooth_qti.so");
-        auto &original = qti ? original_QTI_DmSetLocalDiRecord : original_BTA_DmSetLocalDiRecord;
-        auto &add_attribute = qti ? qtiSdpAddAttribute : sdpAddAttribute;
-        if (!original) {
-            add_attribute = add_attribute_offset
-                    ? reinterpret_cast<SdpAddAttribute>(base + add_attribute_offset) : nullptr;
-            void *target = reinterpret_cast<void *>(base + sdp_offset);
-            void *replacement = qti ? (void *) fake_QTI_DmSetLocalDiRecord
-                                    : (void *) fake_BTA_DmSetLocalDiRecord;
-            const int result = hook_func(target, replacement, (void **) &original);
-            LOGI("SDP hook result=%d tipi_writer=%d stack=%s", result,
-                 add_attribute != nullptr, libname);
-        }
+    // JNI and QTI can coexist. Use the registration and writer from the same stack.
+    const bool qti = !strcmp(libname, "libbluetooth_qti.so");
+    auto &add_attribute = qti ? qtiSdpAddAttribute : sdpAddAttribute;
+    const uintptr_t writer = add_attribute_offset ? base + add_attribute_offset : 0;
+    bool sdp_hooked = false;
+    if (isLegacyTwoArgBtaDiRecordSymbol(bta_symbol.c_str())) {
+        sdp_hooked = installDiRecordHook(
+                libname, "BTA Device ID", base + bta_offset, writer,
+                qti ? fake_QTI_DmSetLocalDiRecord : fake_BTA_DmSetLocalDiRecord,
+                qti ? original_QTI_DmSetLocalDiRecord : original_BTA_DmSetLocalDiRecord,
+                add_attribute);
+    } else if (bta_symbol == BTA_DI_RECORD_WITHOUT_HANDLE && sdp_registration_offset) {
+        sdp_hooked = installDiRecordHook(
+                libname, "SDP Device ID", base + sdp_registration_offset, writer,
+                qti ? fake_QTI_SDP_SetLocalDiRecord : fake_SDP_SetLocalDiRecord,
+                qti ? original_QTI_SDP_SetLocalDiRecord : original_SDP_SetLocalDiRecord,
+                add_attribute);
+    } else if (bta_offset) {
+        LOGI("Skipping SDP hook: no supported DI registration ABI for %s in %s",
+             bta_symbol.c_str(), libname);
     }
 
-    return chk_offset || sdp_offset;
+    return chk_offset || sdp_hooked;
 }
 
 static void on_library_loaded(const char *name, void *) {
