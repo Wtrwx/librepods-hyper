@@ -24,9 +24,9 @@
 | 能力 | 当前实现 |
 | --- | --- |
 | 多设备音频切换 | 通过 AACP / TiPi 协调 Android 与另一台设备的音频所有权；支持播放触发切换与远端接管时暂停本机媒体 |
-| 连接顺序处理 | 初始化连接优先级名单，并在对端连接就绪后发送中继消息，修复先连 Android、后连 iPhone 的相关路径 |
-| HyperOS 系统集成 | 小米蓝牙扩展兼容、左右耳与充电盒精确电量、系统设备元数据保留 |
-| 融合设备中心 | 在受支持的 HyperOS 面板中显示电量并切换通透、自适应和降噪 |
+| 连接顺序处理 | 修复 Smart Routing 初始化，按耳机报告的连接状态更新优先级；Android 先连时支持交接后的短暂掉线恢复 |
+| HyperOS 系统集成 | 适配实测的 HyperOS 4 / Android 17 蓝牙栈与系统图标，补充左右耳和充电盒精确电量，保留原有设备分类 |
+| 融合设备中心 | 在受支持的 HyperOS 3 / 4 面板中显示电量并切换通透、自适应和降噪 |
 | 心率 | AirPods Pro 3 连接后可在耳机设置中测量并查看实时读数 |
 | 日常控制 | 降噪、通透、自适应模式、入耳检测、电量通知、快捷设置与桌面小组件 |
 | 连接提示 | 可配置底部弹窗与灵动岛样式提示 |
@@ -37,7 +37,7 @@
 
 ### 验证范围
 
-当前主要测试组合为 **小米 17 / HyperOS（Android 16）+ iPhone XR / iOS 16.0 + AirPods Pro 3**。Mac 相关适配来自此前的开发工作；不同耳机、手机系统与固件需要分别验证。
+本次适配在 **小米 17 / HyperOS 4（`OS4.0.6.0.XPCCNXM`，Android 17）+ iPhone SE（第 3 代）+ AirPods Pro 3（`9B47`）** 上测试。历史对照包括 HyperOS 3（Android 16）与 iPhone XR（iOS 16.0）；Mac 相关适配来自此前的开发工作。其他手机系统、耳机与固件组合需要分别验证。
 
 本仓库也保留了上游 [Linux 实现](./linux/README.md)。Hyper 新增的 MIUIx 界面与小米适配面向 Android。
 
@@ -47,6 +47,7 @@
 2. 安装 APK，授予蓝牙、通知及需要使用的其他权限。
 3. 若系统无法原生建立 AirPods 控制通道，或需要多设备身份与小米集成，安装 root / Xposed 环境，并在 LSPosed / Vector 中启用模块与对应作用域。
 4. 多设备使用时，在 App 设置中开启「模拟 Apple 设备」和「允许 Smart Routing 自动切换」，并启用耳机的「自动连接」。按提示重启蓝牙进程后重新连接。
+5. 在已连接耳机的 iPhone 上，选择 **设置 → 蓝牙 → AirPods（ⓘ）→ 连接到此 iPhone → 自动**，不要选择「上次连接到此 iPhone 时」。
 
 完整作用域与故障排查见 [Android 安装指南](./android/README.md)。仅安装 APK 不会自动赋予系统权限或启用 Xposed。
 
@@ -58,9 +59,9 @@
 
 首次设置后，可按以下顺序确认自己的设备组合：
 
-1. 两端暂停，先连接 Android，再连接 iPhone，确认 Android 仍保持连接。
+1. 两端暂停，先连接 Android，再连接 iPhone。如果 Android 短暂掉线，等待重连；这个顺序不保证全程不断。
 2. 在 Android 播放，再在 iPhone 播放，确认音频切换及 Android 暂停。
-3. 返回 Android 重新播放，确认能自动接回；再测试反向连接顺序。
+3. 返回 Android 重新播放，确认能自动接回；再测试反向连接顺序。如果第二台设备刚加入或约 6 秒就掉线，先检查 iPhone 是否选了「自动」。
 
 ## 构建
 
@@ -75,6 +76,7 @@ APK 输出到 `android/app/build/outputs/apk/foss/debug/app-foss-debug.apk`。�
 
 ## 协议与贡献
 
+- [HyperOS 4 / Android 17 适配与 AirPods Smart Routing 分析](./docs/hyperos4-and-smart-routing-analysis.md)
 - [AACP 操作码](./docs/opcodes.md)、[控制命令](./docs/control_commands.md)、[设备信息](./docs/device-info.md)
 - [MIUIx](https://github.com/compose-miuix-ui/miuix)：Compose 界面组件库
 - [apple-wireshark](https://github.com/pabloaul/apple-wireshark)：Apple 蓝牙协议解析工具

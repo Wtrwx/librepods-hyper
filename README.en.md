@@ -13,9 +13,9 @@ LibrePods Hyper is an independently maintained [LibrePods](https://github.com/li
 | Area | Implementation |
 | --- | --- |
 | Smart routing | AACP / TiPi audio ownership between Android and a second host, playback-triggered takeover and pausing Android when the remote host takes over |
-| Connection order | Connection priority list initialization and relay announcements after the peer reaches Connected |
-| HyperOS integration | Xiaomi Bluetooth compatibility, precise earbud / case battery values and preservation of system device metadata |
-| Xiaomi connected devices | Battery levels and Transparency, Adaptive and Noise Cancellation in supported MiLink panels |
+| Connection order | Fixed Smart Routing initialization and priority updates based on the earbuds' connection state, with recovery after a brief Android-first handoff drop |
+| HyperOS integration | Support for the tested HyperOS 4 / Android 17 Bluetooth stack and Settings icon, plus precise earbud / case battery values without replacing native device classification |
+| Xiaomi connected devices | Battery levels and Transparency, Adaptive and Noise Cancellation in supported HyperOS 3 / 4 MiLink panels |
 | Heart rate | Live readings in the earbud settings when AirPods Pro 3 are connected |
 | Everyday controls | Listening modes, ear detection, battery notifications, Quick Settings and a home-screen widget |
 | Interface | MIUIx theme and primary controls, light / dark appearance, with Apple and Material 3 alternatives |
@@ -23,7 +23,7 @@ LibrePods Hyper is an independently maintained [LibrePods](https://github.com/li
 
 Two-host connectivity depends on earbud firmware, the Android Bluetooth stack and the hook environment. Call-priority guards are implemented; test the calling applications you use separately.
 
-The main test combination is **Xiaomi 17 / HyperOS (Android 16), iPhone XR / iOS 16.0 and AirPods Pro 3**. Existing Mac support comes from earlier work. Other combinations require their own validation. The inherited [Linux implementation](./linux/README.md) remains in this repository; Hyper's MIUIx and Xiaomi changes target Android.
+This update was tested with **Xiaomi 17 / HyperOS 4 (`OS4.0.6.0.XPCCNXM`, Android 17), iPhone SE (3rd generation) and AirPods Pro 3 (`9B47`)**. Earlier comparisons include HyperOS 3 (Android 16) and iPhone XR (iOS 16.0); existing Mac support comes from earlier work. Other combinations require their own validation. The inherited [Linux implementation](./linux/README.md) remains in this repository; Hyper's MIUIx and Xiaomi changes target Android.
 
 ## Getting started
 
@@ -31,12 +31,15 @@ The main test combination is **Xiaomi 17 / HyperOS (Android 16), iPhone XR / iOS
 2. Install the FOSS APK and grant the required permissions.
 3. Enable the module in a compatible Xposed framework when your Bluetooth stack needs the workaround, or when using the vendor identity and Xiaomi integrations.
 4. For smart routing, enable **Act as an Apple device**, **Allow automatic Smart Routing takeover**, and the AirPods **Automatic Connection** setting. Reload Bluetooth when prompted and reconnect.
+5. On the iPhone connected to your AirPods, go to **Settings → Bluetooth → AirPods (ⓘ) → Connect to This iPhone → Automatically**, not **When Last Connected to This iPhone**.
 
 See the [Android guide](./android/README.md) for Xposed module scope and troubleshooting. Installing the APK alone does not enable Xposed or grant privileged permissions.
 
 Pair both hosts with AirPods. Routing coordination uses the earbud's Bluetooth control channel; Android and iPhone do not need IP connectivity, Tailscale or an iPhone companion app.
 
-Validate Android-first / iPhone-second connection, playback switching in both directions and pausing the previous host, then repeat with the opposite connection order.
+Test Android-first / iPhone-second and the reverse order, and try playback switching in both directions. With Android connected first, it may briefly disconnect and reconnect when the iPhone joins; uninterrupted handoff is not guaranteed. If either host drops as the second joins or around six seconds later, first check that the iPhone is set to **Automatically**.
+
+See the [HyperOS 4 / Android 17 and Smart Routing analysis (Chinese)](./docs/hyperos4-and-smart-routing-analysis.md) for the Bluetooth ABI change, firmware findings and test limits.
 
 ## Build
 

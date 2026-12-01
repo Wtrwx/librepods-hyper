@@ -9,7 +9,7 @@
 - 模拟 Apple 蓝牙身份、小米系统扩展和本分支测试的多设备组合需要启用相应 Hook。
 - 辅助听力、手势和自适应模式等功能取决于耳机型号与固件。
 
-当前主要测试设备为小米 17（Android 16）、iPhone XR（iOS 16.0）与 AirPods Pro 3。
+本次适配在小米 17（HyperOS 4 `OS4.0.6.0.XPCCNXM`、Android 17 / SDK 37）、iPhone SE（第 3 代）与 AirPods Pro 3（`9B47`）上测试。保留 HyperOS 3 / Android 16 的兼容路径；其他系统版本与固件需单独验证。
 
 ## 安装 APK 与启用 Xposed 模块
 
@@ -31,12 +31,13 @@
 
 ## 多设备与自动切换
 
-在 App 设置中：
-
-1. 开启「模拟 Apple 设备」，按提示重新加载蓝牙。
+1. 在 LibrePods 开启「模拟 Apple 设备」，按提示重新加载蓝牙。
 2. 开启「允许 Smart Routing 自动切换」。默认关闭，需要用户主动开启。
-3. 开启耳机的「自动连接」。
-4. 在 Android 和另一台设备上分别完成 AirPods 配对，然后测试双向播放与连接顺序。
+3. 开启耳机的「自动连接」，并在 Android 和另一台设备上分别完成 AirPods 配对。
+4. 如果另一台是 iPhone，请在耳机已连接时，打开 **设置 → 蓝牙 → AirPods（ⓘ）→ 连接到此 iPhone → 自动**，不要选择「上次连接到此 iPhone 时」。这是 iPhone 自己的设置，和 LibrePods 中的「自动连接」需要分别确认。
+5. 测试两种连接顺序和双向播放。先连 Android 时，iPhone 加入可能让 Android 短暂掉线后重连，不保证全程不断。
+
+背景与验证范围见 [HyperOS 4 适配和 Smart Routing 分析](../docs/hyperos4-and-smart-routing-analysis.md)。
 
 AirPods Pro 3 连接后，可在耳机设置中开启「测量心率」。耳机音频切换到其他设备时，测量会随之停止。
 
@@ -55,6 +56,7 @@ AirPods Pro 3 连接后，可在耳机设置中开启「测量心率」。耳机
 | 蓝牙已连接，App 无法读取状态 | 确认 Bluetooth 作用域实际加载模块、兼容性设置完成，重新连接后查看 L2CAP 错误 |
 | 看不到模拟 Apple 身份选项 | 确认 Xposed 可用，且系统蓝牙作用域已启用 |
 | 小米系统电量异常 | 确认 `com.xiaomi.bluetooth` 作用域，核对模块版本及系统扩展是否加载 |
+| 第二台设备刚加入就掉线，或双连约 6 秒后掉线 | 先确认 iPhone 的「连接到此 iPhone」设为「自动」，并检查 LibrePods 的「自动连接」。如仍复现，记录哪一台掉线及连接顺序 |
 | 切换到 iPhone 后 Android 无法接回 | 确认自动接管与自动连接已开启，再暂停 / 播放触发新的播放意图；记录两端的连接顺序与播放器 |
 | 找不到 GitHub 下载产物 | 打开成功的 Android CI 运行记录，在 Artifacts 中下载 FOSS 调试 APK |
 
